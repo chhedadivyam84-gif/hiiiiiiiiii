@@ -1,0 +1,477 @@
+const path = require("path");
+const fs = require("fs");
+const crypto = require("crypto");
+
+// Load data/.env if present, before anything reads process.env. Node 20.12+/22
+// has this built in, so cloud-backup credentials need no dotenv dependency.
+// Guarded: a shop with no .env (the default, fully-local setup) is normal.
+try {
+  const envPath = path.join(__dirname, "..", "data", ".env");
+  if (fs.existsSync(envPath) && typeof process.loadEnvFile === "function") {
+    process.loadEnvFile(envPath);
+  }
+} catch (err) {
+  console.warn("Could not load data/.env:", err.message);
+}
+
+/* ============================================================
+   SHOP TIMEZONE — must be set before anything creates a Date.
+   ------------------------------------------------------------
+   Every stored `date` column is the shop's calendar date, taken
+   from the server's local timezone (see todayStr() in util.js).
+   A cloud host runs its containers in UTC, so without this the
+   server's "local" time IS UTC: in India (UTC+5:30) every bill,
+   cash entry and payment made between midnight and 5:30am gets
+   stamped with YESTERDAY's date, and at a month boundary lands
+   in the previous GST period. That is not theoretical — it was
+   exactly what this deployment was doing.
+
+   Defaults to India because that is who this app is for; set
+   the TZ environment variable to override (e.g. TZ=Asia/Dubai)
+   without touching code. Set here rather than only as a hosting
+   env var so a shop that forgets to configure it is still right.
+   ============================================================ */
+// Only ASSIGN when defaulting. Re-assigning process.env.TZ to the value it
+// already holds still invalidates Node's timezone cache, and on some platforms
+// it then re-resolves to the SYSTEM zone instead of the string — which would
+// silently ignore an operator's explicit TZ. Leaving it untouched avoids that.
+if (!process.env.TZ) process.env.TZ = "Asia/Kolkata";
+
+start().catch(err => {
+  console.error("Fatal startup error:", err);
+  process.exit(1);
+});
+
+/* ============================================================
+   ONE BUCKET PER SHOP
+
+   restore.js repopulates an empty disk from the NEWEST shop-*.db in the
+   bucket. It has no way to tell whose it is, and it should not need one:
+   a bucket is meant to hold one shop's books.
+
+   Two sold copies pointed at the same bucket would therefore overwrite
+   each other's backups and, the first time either was redeployed,
+   restore the other shop's entire book — customers, bills, outstanding.
+   There is no recovering from that quietly, and nothing later in the
+   code can make up for it.
+
+   SUPABASE_BUCKET has a default so the shop's own copy needs no
+   configuration. On a SOLD copy that default is a trap: whoever sets up
+   the second buyer and leaves the variable unset lands both on
+   "shop-backups". So a licence-enforced copy must name its bucket.
+
+   This refuses at start-up rather than warning, and start-up on a hosted
+   copy is the first deploy — before the shop has entered anything. It is
+   the one moment when failing costs nothing and is impossible to miss.
+   ============================================================ */
+function assertOwnBucket() {
+  const sold = require("./license").enabled();
+  if (!sold) return;                       // the shop's own copy: unchanged
+  const url = (process.env.SUPABASE_URL || "").trim();
+  const r2 = (process.env.R2_ACCOUNT_ID || "").trim();
+  if (!url && !r2) return;                 // no cloud backup configured at all
+
+  const named = (process.env.SUPABASE_BUCKET || "").trim() || (process.env.R2_BUCKET || "").trim();
+  if (named) return;
+
+  console.error("");
+  console.error("  Cloud backup is configured but no bucket is named.");
+  console.error("");
+  console.error("  Set SUPABASE_BUCKET (or R2_BUCKET) to a bucket used by THIS shop");
+  console.error("  and no other. Without it this copy would fall back to the shared");
+  console.error("  default name, overwrite another shop's backups, and restore their");
+  console.error("  books the next time it was redeployed.");
+  console.error("");
+  console.error("  One bucket per shop. Refusing to start.");
+  console.error("");
+  process.exit(1);
+}
+
+async function start() {
+  assertOwnBucket();
+  // Must happen before anything requires ./db — on an ephemeral-disk host
+  // (Render free tier resets the filesystem on every redeploy) this is what
+  // puts shop.db back in place from the last cloud snapshot, before the
+  // database module opens (and would otherwise create empty) the file.
+  const restore = await require("./restore").restoreIfNeeded();
+  if (restore.restored) {
+    const many = restore.businesses > 1 ? `, ${restore.businesses} businesses` : "";
+    console.log(`[restore] Restored database from cloud backup: ${restore.file} (${restore.size} bytes${many})`);
+    // Loud: the app is up but not everything came back with it.
+    if (restore.partial) console.error(`[restore] INCOMPLETE — ${restore.partial}`);
+  } else {
+    console.log(`[restore] Skipped: ${restore.reason}`);
+  }
+
+  const express = require("express");
+  const session = require("express-session");
+  const db = require("./db");
+  const backup = require("./backup");
+  const { requireAuth, requireRole } = require("./auth");
+
+  /* Keeps the shop's delivery rounds identical on every machine it runs on.
+     Insert-only, and limited to this shop by name — see seed-areas.js. */
+  try {
+    const { added, fixed, routed, moved } = require("./seed-areas").seedCentralLineAreas(db);
+    if (added)  console.log(`[areas] added ${added} station delivery areas`);
+    if (fixed)  console.log(`[areas] moved ${fixed} area(s) to a corrected round`);
+    if (routed) console.log(`[areas] set the round on ${routed} area(s)`);
+    if (moved)  console.log(`[areas] reordered ${moved} areas into line order`);
+  } catch (err) {
+    /* The file is absent by design in a build for sale — one shop's delivery
+       rounds are not a buyer's data. That is not a fault, so it is silent;
+       anything else is worth seeing, but never worth blocking billing over. */
+    if (err.code !== "MODULE_NOT_FOUND") console.error("[areas] seed skipped:", err.message);
+  }
+
+  const app = express();
+  const PORT = process.env.PORT || 3000;
+
+// Session secret persists across restarts in data/session-secret so logins
+// aren't wiped every time the shop PC reboots the app.
+// Follows DATA_DIR too: on a mounted disk the secret survives the container,
+// so a restart doesn't sign every till in the shop out mid-sale.
+const SECRET_PATH = path.join(
+  process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(__dirname, "..", "data"),
+  "session-secret.txt");
+let sessionSecret;
+if (fs.existsSync(SECRET_PATH)) {
+  sessionSecret = fs.readFileSync(SECRET_PATH, "utf8").trim();
+} else {
+  sessionSecret = crypto.randomBytes(32).toString("hex");
+  fs.writeFileSync(SECRET_PATH, sessionSecret);
+}
+
+const isProduction = process.env.NODE_ENV === "production";
+
+// Behind Fly.io's proxy, TLS is terminated upstream and requests reach us
+// over plain HTTP with X-Forwarded-Proto set — trust it so secure cookies work.
+app.set("trust proxy", 1);
+
+// Raised from Express's 100kb default so a payment's base64-encoded receipt
+// attachment (up to 8MB decoded, see attachments.js) fits in one JSON request.
+app.use(express.json({ limit: "12mb" }));
+app.use(session({
+  secret: sessionSecret,
+  resave: false,
+  saveUninitialized: false,
+  cookie: {
+    maxAge: 1000 * 60 * 60 * 24 * 30, // 30 days — shop staff shouldn't have to re-enter the PIN daily
+    httpOnly: true,
+    sameSite: "lax",
+    secure: isProduction
+  }
+}));
+
+/* ------------------------------------------------------------
+   SUBSCRIPTION GATE
+   Once a licence has expired the app goes READ-ONLY rather than
+   locking the shop out: they can still log in, look up and print
+   old invoices, and download a full backup. Only the actions that
+   create or change records are refused.
+
+   That's deliberate. Their invoices are records they're legally
+   required to keep, and a shop that cannot reach its own books is
+   a support call and a refund, not a renewal. Blocking new billing
+   is enough to make renewing the obvious choice.
+
+   Reads (GET/HEAD) always pass. So do the few writes needed to get
+   BACK to working: logging in, and saving a new licence key.
+   ------------------------------------------------------------ */
+const license = require("./license");
+const checkin = require("./licenseCheckin");
+const tenants = require("./tenants");
+const { todayStr } = require("./util");
+const LICENCE_EXEMPT = [
+  "/api/auth",      // must be able to log in to see the renew screen
+  "/api/license",   // entering the new key
+  "/api/backup"     // taking their data with them
+];
+app.use("/api", (req, res, next) => {
+  if (!license.enabled()) return next();
+  if (req.method === "GET" || req.method === "HEAD" || req.method === "OPTIONS") return next();
+  if (LICENCE_EXEMPT.some(p => req.originalUrl.startsWith(p))) return next();
+
+  /* A SHOP THAT SIGNED IN WITH A USER ID HAS ALREADY BEEN JUDGED.
+     ------------------------------------------------------------
+     It was judged at /shop-login, against the panel, by name — and the
+     answer is in the tenant map. It has no activation code of its own and
+     was never asked for one, because nobody typed a code to get in.
+
+     This gate used to fall through to the activation check anyway, and did
+     it from ABOVE the company binder, so settings() read the DEFAULT
+     company's row rather than the shop's. Two consequences, and the second
+     is the one customers actually saw:
+
+       - every save came back "Enter the activation code from your
+         supplier", because that row's activation_code is empty and always
+         will be; and
+       - typing the code in Settings did not help. That writes into the
+         SHOP's row, correctly, but this gate was still reading the default
+         company's — so it asked again, and again, and again, and there was
+         no code on earth that would have stopped it.
+
+     Their subscription is still enforced, just from the thing that
+     actually knows it. The tenant row is read fresh rather than trusting
+     the session copy, so a demo converted to paid takes effect without
+     making them sign in again. */
+  const t = req.session && req.session.tenant;
+  if (t && t.username) {
+    let row = null;
+    try { row = tenants.get(t.username); } catch (e) { /* map unreadable; the session copy stands */ }
+    const until = (row && row.expires_on) || t.expiresOn || "";
+    if (!until || until >= todayStr()) return next();
+    const plan = (row && row.plan) || t.plan;
+    return res.status(403).json({
+      /* The words the shopkeeper was promised, unchanged. */
+      error: plan === "demo"
+        ? "Demo License Expired – Please Contact Admin"
+        : "This subscription has ended. Please contact your supplier. "
+          + "The app is read-only until this is sorted out — you can still view, print and back up your records.",
+      licenseExpired: true,
+      licenceStatus: "expired"
+    });
+  }
+
+  // Through resolveKey, so LICENSE_KEY counts here too. This is the gate that
+  // actually holds the app read-only: reading the database directly would keep
+  // a host that wipes its disk locked out however the key was supplied.
+  /* Two ways a copy can be licensed, and it uses whichever it was sold
+     under. A copy pointed at a licence server asks that (its answer can
+     be withdrawn); an older copy with a signed key on disk asks the key
+     (it cannot). Both end at the same read-only gate below, so there is
+     one place where the app decides to stop accepting writes. */
+  let st;
+  if (checkin.enabled()) {
+    st = checkin.state();
+    if (!st.blocked) return next();
+  } else {
+    /* Read from the database rather than a cached value: on a host that
+       wipes its disk, a stale in-memory copy would keep a shop locked
+       out however the key was actually supplied. */
+    const row = db.prepare("SELECT license_key FROM settings WHERE id = 1").get();
+    st = license.state(license.resolveKey(row && row.license_key));
+    if (!st.expired) return next();
+  }
+  return res.status(403).json({
+    error: `${st.message} The app is read-only until this is sorted out — you can still view, print and back up your records.`,
+    licenseExpired: true,
+    licenceStatus: st.status
+  });
+});
+
+/* Bind the request to its business BEFORE any route runs — INCLUDING the
+   login. This used to sit below the auth mount, so /api/auth/staff-list
+   and /api/auth/login always read the DEFAULT company's staff table. On a
+   single-shop install that was invisible; the moment one installation
+   serves several shops it means everybody lands in the first shop's books
+   and signs in with the first shop's staff list.
+
+   The id comes from the SESSION, never from the request — anything the
+   browser can send, the browser can forge, and forging this would open
+   another business's books. */
+app.use("/api", (req, res, next) => {
+  /* A shop that signed in as a tenant is PINNED to its own company here,
+     ahead of anything else. businesses.js already refuses to switch a
+     tenant elsewhere; this is the second lock on the same door, so that a
+     bug in the first one is a bug and not a data breach. On an
+     installation serving a hundred shops the cost of being wrong once is
+     one shopkeeper reading another's books. */
+  const tenant = req.session && req.session.tenant;
+  const id = (tenant && tenant.companyId)
+    || (req.session && req.session.businessId)
+    || db.companies.defaultId();
+  db.companies.runAs(id, next);
+});
+
+app.use("/api/auth", require("./routes/auth"));
+
+/* A closed financial year stops accepting writes. Mounted after /api/auth so
+   signing in is never blocked, and before every data route so a bill, payment
+   or entry cannot be back-dated into a year already filed. Reads are
+   untouched — a closed year stays fully visible, printable and exportable. */
+app.use("/api", require("./fyLock").guard);
+
+/* ============================================================
+   DELETE IS THE OWNER'S ALONE
+
+   Mounted here rather than added to each route on purpose. Thirteen of
+   the eighteen delete routes already checked the role and four did not —
+   an e-way bill number could be wiped off an invoice by anyone signed in —
+   and the reason is simply that a guard written eighteen times gets
+   written seventeen times. A route added next month inherits this one
+   without anybody remembering to.
+
+   It sits ahead of every data route and behind /api/auth, so signing in
+   still works and nothing that touches the books is reachable without
+   passing through it.
+
+   This is the API-level half of the rule. The screens hide their delete
+   controls too, but that is a courtesy to the user, not the enforcement:
+   a hidden button is still a request anyone can send by hand.
+   ============================================================ */
+app.use("/api", (req, res, next) => {
+  if (req.method !== "DELETE") return next();
+  /* An owner previewing as a staff member is refused too. A preview that
+     quietly kept the delete button would show the owner a screen no staff
+     member will ever see, which is the one thing it exists to prevent.
+     Leaving the preview is one tap and restores it. */
+  const inPreview = req.session && req.session.role === "owner" && req.session.previewStaffId;
+  if (req.session && req.session.loggedIn && req.session.role === "owner" && !inPreview) return next();
+
+  if (inPreview) {
+    return res.status(403).json({
+      error: "You are viewing the app as a staff member. Stop the preview to delete anything."
+    });
+  }
+  return res.status(403).json({
+    error: "Only the shop owner can delete records. Ask the owner, or cancel the document instead."
+  });
+});
+/* What this shop was sold. Mounted here, above every business route and
+   below the company binder, so one line covers the whole app rather than
+   forty routes each remembering to check. Reads are never refused. */
+app.use("/api", require("./featureGate").gate());
+
+app.use("/api/license", requireAuth, require("./routes/license"));
+
+
+app.use("/api/businesses", requireAuth, require("./routes/businesses"));
+app.use("/api/settings", requireAuth, require("./routes/settings"));
+app.use("/api/products", requireAuth, require("./routes/products"));
+app.use("/api/customers", requireAuth, require("./routes/customers"));
+app.use("/api/suppliers", requireAuth, require("./routes/suppliers"));
+app.use("/api/invoices", requireAuth, require("./routes/invoices"));
+app.use("/api/reports", requireAuth, require("./routes/reports"));
+app.use("/api/accounting", requireAuth, require("./routes/accounting"));
+app.use("/api/ewaybill", requireAuth, require("./routes/ewaybill"));
+app.use("/api/ewb", requireAuth, require("./routes/ewb"));
+app.use("/api/data-health", requireAuth, require("./routes/dataHealth"));
+app.use("/api/gst", requireAuth, require("./routes/gst"));
+app.use("/api/product-query", requireAuth, require("./routes/productQuery"));
+app.use("/api/export", requireAuth, require("./routes/export"));
+app.use("/api/areas", requireAuth, require("./routes/areas"));
+app.use("/api/dispatch", requireAuth, require("./routes/dispatch"));
+app.use("/api/delivery", requireAuth, require("./routes/delivery"));
+app.use("/api/alerts", requireAuth, require("./routes/alerts"));
+app.use("/api/notes", requireAuth, require("./routes/notes"));
+app.use("/api/categories", requireAuth, require("./routes/categories"));
+app.use("/api/cashbook", requireAuth, require("./routes/cashbook"));
+app.use("/api/bankbook", requireAuth, require("./routes/bankbook"));
+app.use("/api/bank-accounts", requireAuth, require("./routes/bankAccounts"));
+app.use("/api/cheques", requireAuth, require("./routes/cheques"));
+app.use("/api/inquiries", requireAuth, require("./routes/inquiries"));
+app.use("/api/purchases", requireAuth, require("./routes/purchases"));
+app.use("/api/purchase-orders", requireAuth, require("./routes/purchaseOrders"));
+app.use("/api/selection-slips", requireAuth, require("./routes/selectionSlips"));
+app.use("/api/whatsapp", requireAuth, require("./routes/whatsapp"));
+app.use("/api/gst-filings", requireAuth, require("./routes/gstFilings"));
+app.use("/api/price-lists", requireAuth, require("./routes/priceLists"));
+app.use("/api/quotations", requireAuth, require("./routes/quotations"));
+app.use("/api/sales-orders", requireAuth, require("./routes/salesOrders"));
+app.use("/api/sales-returns", requireAuth, require("./routes/salesReturns"));
+app.use("/api/purchase-returns", requireAuth, require("./routes/purchaseReturns"));
+app.use("/api/stock-ins", requireAuth, require("./routes/stockIns"));
+app.use("/api/locations", requireAuth, require("./routes/locations"));
+app.use("/api/transfers", requireAuth, require("./routes/transfers"));
+/* requireAuth only, not requireRole: /permissions/me is how a staff member's
+   own screen learns what to show them, and it is the one thing here a
+   non-owner can read. Everything else inside is behind requireRole. */
+app.use("/api/permissions", requireAuth, require("./routes/permissions"));
+app.use("/api/staff", requireAuth, requireRole("owner"), require("./routes/staff"));
+app.use("/api/audit", requireAuth, requireRole("owner"), require("./routes/audit"));
+app.use("/api/backup", requireAuth, requireRole("owner"), require("./routes/backup"));
+app.use("/api/print", requireAuth, require("./routes/print"));
+app.use("/api/print-manager", requireAuth, require("./routes/printManager"));
+app.use("/api/numbering", requireAuth, require("./routes/numbering"));
+app.use("/api/attachments", requireAuth, require("./routes/attachments"));
+app.use("/api/reset", requireAuth, requireRole("owner"), require("./routes/reset"));
+app.use("/api/financial-years", requireAuth, requireRole("owner"), require("./routes/financialYears"));
+
+// Belt-and-braces cache busting on top of the no-cache header below: every
+// script/stylesheet URL in index.html gets a ?v=<boot time> query string,
+// changed on every server restart (i.e. every deploy). A browser that
+// ignores Cache-Control entirely and just heuristically caches by URL still
+// can't serve a stale file after a deploy, since the URL itself is new —
+// this is what actually fixed reports of phones showing a redesign from
+// weeks earlier despite the no-cache header already being deployed.
+const BOOT_VERSION = Date.now();
+const INDEX_PATH = path.join(__dirname, "..", "public", "index.html");
+let versionedIndexHtml = null;
+function getVersionedIndexHtml() {
+  if (!versionedIndexHtml) {
+    const html = fs.readFileSync(INDEX_PATH, "utf8");
+    versionedIndexHtml = html.replace(
+      /(src|href)="(\/(?:js|css)\/[^"]+)"/g,
+      (match, attr, url) => `${attr}="${url}?v=${BOOT_VERSION}"`
+    );
+  }
+  return versionedIndexHtml;
+}
+app.get("/", (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  res.type("html").send(getVersionedIndexHtml());
+});
+
+// Cache-Control: no-cache (not no-store) forces a revalidation round-trip on
+// EVERY load rather than trusting a locally-cached copy for a while — some
+// mobile browsers apply their own heuristic freshness lifetime to static
+// files even without an explicit max-age, silently serving a stale app.js/
+// style.css after a deploy until that heuristic expires. The revalidation
+// itself is cheap (a 304 with no body when the file hasn't changed, via the
+// ETag express.static already sets), so this doesn't add real cost. The
+// ?v= query string above is the primary defence; this is a second layer for
+// any request that somehow reaches these files without going through /.
+app.use(express.static(path.join(__dirname, "..", "public"), {
+  setHeaders: (res, filePath) => {
+    if (/\.(js|css)$/.test(filePath)) res.setHeader("Cache-Control", "no-cache");
+  }
+}));
+
+app.use((err, req, res, next) => {
+  console.error(err);
+  res.status(500).json({ error: "Something went wrong on the server." });
+});
+
+/* Not awaited and not blocking: a licence server that is slow to wake
+   must never hold up a shop opening its own app. Whatever was cached at
+   the last successful check-in applies until it answers. */
+checkin.start();
+
+app.listen(PORT, "0.0.0.0", () => {
+  console.log(`Shop Manager running on port ${PORT}`);
+  if (!isProduction) {
+    console.log(`Open http://localhost:${PORT}`);
+    console.log("On other phones/tablets on the same WiFi, use this PC's local IP address instead of localhost.");
+  }
+  // Automatic rotating snapshots (+ cloud if configured). Started after the
+  // server is up so a backup can never delay accepting requests.
+  backup.startSchedule();
+});
+
+// On an ephemeral-disk host (Render), a code deploy kills THIS process and
+// boots a brand new container with an empty disk — restore.js then repopulates
+// it from whatever the last cloud backup happened to be. Without this hook,
+// anything the shop entered live after that last backup and before the deploy
+// is silently gone forever the moment the old container is torn down. Render
+// sends SIGTERM (with a short grace period) before the hard kill, so taking
+// one last snapshot right here closes that gap for the one event that
+// actually destroys the disk — routine restarts/spin-downs don't reach this
+// (the process just stops, disk survives), only a genuine redeploy does.
+let shuttingDown = false;
+process.on("SIGTERM", () => {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log("[shutdown] SIGTERM received — taking a final backup before exit...");
+  const done = () => process.exit(0);
+  // Don't let a stalled cloud upload hold up the exit past Render's own grace
+  // period — the local VACUUM INTO snapshot (the part that matters most,
+  // since restore.js prefers cloud but local-first design assumes it can
+  // stand alone) has already landed synchronously inside runBackup by then.
+  const forceTimer = setTimeout(done, 8000).unref?.();
+  require("./backup").runBackup("pre-shutdown")
+    .then(r => console.log(`[shutdown] backup complete: ${r.file} (${r.size} bytes)${r.cloud.ok ? " + cloud" : ""}`))
+    .catch(err => console.error("[shutdown] backup FAILED:", err.message))
+    .finally(() => { clearTimeout(forceTimer); done(); });
+});
+}

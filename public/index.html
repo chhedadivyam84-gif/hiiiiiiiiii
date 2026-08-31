@@ -1,0 +1,1591 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1e2a4a">
+<title>Shop Manager</title>
+<link rel="manifest" href="/manifest.json">
+<link rel="icon" href="/icons/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/css/style.css">
+<style id="page-size-style"></style>
+<script>
+/* The chosen colour, before anything is drawn.
+
+   app.js reads the same remembered key, but it loads at the end of the
+   body — so until now the first thing painted was always navy, and a shop
+   on another colour watched their app change under them. The splash below
+   would have done it most visibly of all. Duplicated here on purpose:
+   four lines in the head are the only way to be right on the first frame. */
+try {
+  var t = localStorage.getItem("shopManagerAppTheme");
+  if (t && t !== "navy-gold") document.documentElement.setAttribute("data-theme", t);
+} catch (e) { /* private mode — the default is already correct */ }
+
+/* THE SPLASH COMES DOWN NO MATTER WHAT.
+
+   app.js takes it away as soon as there is something to show, and that is
+   the path that runs every morning. This is the other one. It lives here,
+   in the head, because a splash is the one piece of UI that can hide a
+   fault instead of revealing it: if app.js fails to parse — a bad deploy,
+   a half-cached file — nothing inside app.js runs, including its own
+   safety net, and the shop is left looking at a logo that never leaves,
+   with the login sitting underneath it the whole time.
+
+   Eight seconds, deliberately longer than the app's own six, so on a
+   healthy-but-slow start it is app.js that clears the screen and this
+   never fires. */
+setTimeout(function () {
+  var el = document.getElementById("splash");
+  if (!el || el.dataset.going) return;
+  el.dataset.going = "1";
+  el.classList.add("is-done");
+  setTimeout(function () { if (el.parentNode) el.parentNode.removeChild(el); }, 400);
+}, 8000);
+</script>
+</head>
+<body>
+
+<!-- ============ STARTING ============
+     Covers the gap between the page arriving and boot() knowing whether to
+     show the login or the app. Without it that gap shows a half-drawn login
+     screen with placeholder initials, which then changes. Removed from the
+     document once it has faded, so it can never sit over the app catching
+     taps. -->
+<div id="splash" role="status" aria-label="Shop Manager is starting">
+  <div class="splash-lockup">
+    <div class="splash-mark">SM</div>
+    <div class="splash-name">Shop Manager</div>
+    <div class="splash-rule"></div>
+    <div class="splash-sub">Stock, billing and GST</div>
+  </div>
+
+  <!-- The ribbon. Many fine lines rather than one thick band, because the
+       lines cross each other as they travel at different speeds and that
+       is what makes it read as moving cloth instead of a sliding shape.
+
+       Drawn once and moved with transforms only — no per-frame JavaScript,
+       nothing recalculated, so it stays smooth on the cheap Android phones
+       this runs on. The path repeats every 600 units and each layer travels
+       exactly 600, so the loop has no seam. -->
+  <svg class="splash-ribbon" viewBox="0 0 1800 320" preserveAspectRatio="none" aria-hidden="true">
+    <defs>
+      <path id="sp-wave" d="M0,160 C100,100 200,100 300,160 S500,220 600,160 S800,100 900,160
+                            S1100,220 1200,160 S1400,100 1500,160 S1700,220 1800,160
+                            S2000,100 2100,160 S2300,220 2400,160"/>
+      <linearGradient id="sp-g1" x1="0" y1="0" x2="1" y2="0">
+        <stop offset="0"   stop-color="var(--gold)"  stop-opacity=".05"/>
+        <stop offset=".45" stop-color="var(--gold)"  stop-opacity=".85"/>
+        <stop offset="1"   stop-color="#fff"         stop-opacity=".18"/>
+      </linearGradient>
+      <linearGradient id="sp-g2" x1="0" y1="0" x2="1" y2="0">
+        <stop offset="0"   stop-color="#fff"        stop-opacity=".30"/>
+        <stop offset=".55" stop-color="var(--gold)" stop-opacity=".45"/>
+        <stop offset="1"   stop-color="var(--gold)" stop-opacity=".05"/>
+      </linearGradient>
+    </defs>
+
+    <g class="sp-band sp-band-1" stroke="url(#sp-g1)" fill="none" stroke-width="1.6">
+      <use href="#sp-wave" y="-18"/><use href="#sp-wave" y="-12"/><use href="#sp-wave" y="-6"/>
+      <use href="#sp-wave" y="0"/><use href="#sp-wave" y="6"/><use href="#sp-wave" y="12"/>
+      <use href="#sp-wave" y="18"/>
+    </g>
+    <g class="sp-band sp-band-2" stroke="url(#sp-g2)" fill="none" stroke-width="1.3">
+      <use href="#sp-wave" y="24"/><use href="#sp-wave" y="32"/><use href="#sp-wave" y="40"/>
+      <use href="#sp-wave" y="48"/><use href="#sp-wave" y="56"/>
+    </g>
+    <g class="sp-band sp-band-3" stroke="url(#sp-g1)" fill="none" stroke-width="1">
+      <use href="#sp-wave" y="-52"/><use href="#sp-wave" y="-44"/><use href="#sp-wave" y="-36"/>
+    </g>
+  </svg>
+
+  <div class="splash-tag">Everything your counter needs, in one place</div>
+</div>
+
+<div id="toast" style="display:none;"></div>
+<div id="shell">
+
+  <!-- ============ LOGIN ============ -->
+  <div id="login">
+    <div class="logo" id="login-logo">SP</div>
+    <h1 id="login-title">Shop Manager</h1>
+
+    <div id="login-step-shop" style="display:none;">
+      <p>Sign in to your shop with the user ID and password your supplier gave you.</p>
+      <label class="field-label" for="shop-user">User ID or Email</label>
+      <input type="text" id="shop-user" autocomplete="username" inputmode="email"
+             placeholder="Mobile number or email">
+      <label class="field-label" for="shop-pass" style="margin-top:10px;">Password</label>
+      <input type="password" id="shop-pass" autocomplete="current-password" placeholder="Password">
+      <button class="btn btn-primary" id="shop-login-btn" style="margin-top:14px;width:100%;">Continue</button>
+      <div id="shop-login-note" class="muted" style="font-size:11.5px;margin-top:10px;"></div>
+    </div>
+
+    <div id="login-step-staff">
+      <p>Staff access only. Select your name to continue.</p>
+      <div id="staff-picker"></div>
+      <a href="#" id="switch-shop-link" style="display:none;font-size:12px;font-weight:700;margin-top:14px;">Sign in to a different shop</a>
+    </div>
+
+    <div id="login-step-pin" style="display:none;">
+      <p id="login-pin-prompt">Enter your PIN.</p>
+      <div id="pin-dots"></div>
+      <div id="pinpad"></div>
+      <a href="#" id="login-back-link">Cancel</a>
+    </div>
+
+    <div id="login-error"></div>
+  </div>
+
+  <!-- ============ APP ============ -->
+  <div id="app" style="display:none;">
+    <header class="topbar">
+      <div class="row">
+        <!-- Every screen has a route from here. The bottom bar carries the
+             seven used all day; this carries the rest, which otherwise exist
+             only as tiles on Home. -->
+        <button id="menu-btn" class="menu-btn" title="Menu" aria-label="Menu">&#9776;</button>
+        <div style="flex:1;min-width:0;">
+          <div class="greet-sub" id="hdr-sub">Owner Dashboard</div>
+          <div class="greet-main" id="hdr-main">Namaste</div>
+          <!-- Which business you are in must never be a guess: it decides
+               whose stock you sell and whose name goes on the bill. -->
+          <button id="biz-switch" class="biz-switch" style="display:none;">
+            <span id="biz-name">…</span> <span class="biz-caret">&#9662;</span>
+          </button>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <!-- What is still waiting, on every screen rather than only on Home:
+               an unbilled challan is worth seeing while you are billing. -->
+          <button id="bell-btn" class="bell" title="Reminders">
+            &#128276;<span id="bell-count" class="bell-count" style="display:none;">0</span>
+          </button>
+          <button id="refresh-btn" title="Refresh">&#8635;</button>
+          <button class="avatar" id="avatar-btn">SP</button>
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <!-- HOME -->
+      <div class="screen" id="screen-home">
+        <div class="stat-grid">
+          <div class="stat-card navy"><div class="label">Today's Sales</div><div class="value" id="stat-sales">₹0</div></div>
+          <div class="stat-card plain"><div class="label">Today's Profit (est.)</div><div class="value" id="stat-profit">₹0</div></div>
+          <div class="stat-card plain"><div class="label">Outstanding (Receivable)</div><div class="value red" id="stat-outstanding">₹0</div></div>
+          <div class="stat-card plain"><div class="label">Payable</div><div class="value red" id="stat-payable">₹0</div></div>
+          <div class="stat-card plain"><div class="label">Cash Balance</div><div class="value" id="stat-cash">₹0</div></div>
+          <div class="stat-card plain"><div class="label">Bank Balance</div><div class="value" id="stat-bank">₹0</div></div>
+          <div class="stat-card plain"><div class="label">Low Stock</div><div class="value" id="stat-lowstock">0</div></div>
+        </div>
+
+        <div class="qa-head">
+          <span id="qa-edit-note" class="muted"></span>
+          <button id="qa-edit" class="qa-edit-btn">Edit tiles</button>
+          <button id="qa-edit-done" class="qa-edit-btn primary" style="display:none;">Done</button>
+        </div>
+        <div class="quick-actions">
+          <button class="qa-btn" data-tile="billing" data-goto="billing"><span class="ic">&#128220;</span>New Invoice</button>
+          <button class="qa-btn" data-tile="purchase" data-goto="purchase"><span class="ic">&#128722;</span>New Purchase</button>
+          <button class="qa-btn" data-tile="po" data-goto="po"><span class="ic">&#128203;</span>Purchase Order</button>
+          <button class="qa-btn" data-tile="quotation" data-goto="quotation"><span class="ic">&#128221;</span>Quotation</button>
+          <button class="qa-btn" data-tile="so" data-goto="so"><span class="ic">&#128197;</span>Sales Order</button>
+          <button class="qa-btn" data-tile="bankbook" data-goto="bankbook"><span class="ic">&#127974;</span>Bank Book</button>
+          <button class="qa-btn" data-tile="inquiries" data-goto="inquiries"><span class="ic">&#128222;</span>Inquiries</button>
+          
+          <button class="qa-btn" data-tile="shop" data-inv-location-goto="shop"><span class="ic">&#127978;</span>Shop Stock</button>
+          <button class="qa-btn" data-tile="warehouse" data-inv-location-goto="warehouse"><span class="ic">&#127974;</span>Warehouse Stock</button>
+          
+          
+          <!-- Not the same thing as Product Query beside it, and the two are
+               easy to confuse. This answers the question shouted across a
+               counter — "what's the rate, have we got it" — in one tap and
+               one line per size. Product Query answers "everything that has
+               ever moved this", which is a report and takes filters. -->
+          <button class="qa-btn" data-tile="scan" id="qa-scan"><span class="ic">&#128247;</span>Scan Barcode</button>
+          <button class="qa-btn" data-tile="labels" id="qa-labels"><span class="ic">&#127991;</span>Barcode Labels</button>
+          <button class="qa-btn" data-tile="product-search" id="qa-product-search"><span class="ic">&#128270;</span>Product Search</button>
+          <button class="qa-btn" data-tile="pquery" data-goto="pquery"><span class="ic">&#128269;</span>Product Query</button>
+          <button class="qa-btn" data-tile="printmgr" data-goto="printmgr"><span class="ic">&#128424;</span>Print Manager</button>
+          <button class="qa-btn" data-tile="cheque" data-goto="cheque"><span class="ic">&#128179;</span>Print Cheque</button>
+          <button class="qa-btn" data-tile="accounts" data-goto="accounts"><span class="ic">&#129534;</span>Accounts</button>
+          <button class="qa-btn" data-tile="payment" id="qa-payment"><span class="ic">&#128176;</span>Payment</button>
+          
+          <!-- Also on the bottom bar, but that sits at the far right on a
+               phone where a thumb reaches least. Everything else on this
+               screen has a tile; this had none. -->
+          
+          
+          <button class="qa-btn" data-tile="notes" data-goto="notes"><span class="ic">&#128221;</span>Notepad</button>
+        </div>
+
+        <div class="section-title">7-Day Revenue</div>
+        <div class="card"><div class="bar-chart" id="revenue-chart"></div></div>
+
+        <div class="section-title">Best Selling Products</div>
+        <div class="card" id="best-sellers"></div>
+
+        <div class="section-title">Top Customers</div>
+        <div class="card" id="top-customers"></div>
+
+        <div class="section-title">Recent Invoices</div>
+        <div class="card" id="recent-invoices"></div>
+      </div>
+
+      <!-- BILLING -->
+      <div class="screen" id="screen-billing">
+        <div id="edit-mode-banner" style="display:none;"></div>
+        <!-- Previous / Next stepper, shown only while an existing Tax Invoice
+             or Challan is open for editing — mirrors #pur-bill-nav on the
+             New Purchase screen. -->
+        <div id="bill-nav-billing"></div>
+        <div class="doctype-toggle" id="doctype-toggle">
+          <button class="doctype-btn selected" data-doctype="invoice">🧾 Tax Invoice<small>with prices &amp; GST</small></button>
+          <button class="doctype-btn" data-doctype="challan">📦 Delivery Challan<small>items only, no prices</small></button>
+        </div>
+        <div class="inv-flex" style="margin:8px 2px 0;">
+          <span class="muted" id="billing-number-label">Estimate No.</span>
+          <span id="billing-number-display" style="font-weight:800;">—</span>
+        </div>
+
+        <!-- Document date. Defaults to today, so a normal bill needs no thought;
+             changing it backdates the Tax Invoice or Delivery Challan being
+             made, which is what writing up yesterday's paper bills needs. -->
+        <div class="section-title" style="margin-top:0;">Date</div>
+        <input type="date" id="billing-date">
+        <!-- The chosen date is kept after saving, so a batch of old paper bills
+             can be entered without re-picking it each time. That makes it
+             possible to backdate the next REAL sale by forgetting, so a warning
+             shows whenever this isn't today. -->
+        <div id="billing-date-warning" style="display:none;"></div>
+
+        <div class="section-title">Bill to</div>
+        <div class="searchbar" style="margin-top:0;">
+          <span>&#128269;</span><input type="text" id="billing-customer-search" placeholder="Search customer by name or phone">
+        </div>
+        <div class="chip-row" id="billing-customers" style="margin-top:8px;"></div>
+
+        <div class="section-title">Sell from</div>
+        <div class="chip-row" id="billing-location-chips"></div>
+
+        <div class="section-title" id="items-title">Invoice items</div>
+        <div class="card" id="cart-list"><div class="empty-hint">No items yet. Pick from the products below.</div></div>
+
+        <div class="section-title">Add products</div>
+        <div class="searchbar">
+          <span>&#128269;</span><input type="text" id="billing-search" placeholder="Search name, brand or SKU">
+        </div>
+        <div class="card product-picker" id="billing-product-list"></div>
+
+        <!-- Transport &amp; Loading stay visible in both Tax Invoice and
+             Delivery Challan modes — a challan can carry real transport/labour
+             charges even though it has no GST, discount or item pricing. -->
+        <div class="section-title">Transport &amp; Loading</div>
+        <div class="card">
+          <div class="charge-grid">
+            <label class="dim">
+              <span>Transport <em>(₹)</em></span>
+              <input type="number" inputmode="decimal" step="any" min="0" id="transport-input" value="0" placeholder="0">
+            </label>
+            <label class="dim">
+              <span>Loading / Labour <em>(₹)</em></span>
+              <input type="number" inputmode="decimal" step="any" min="0" id="loading-input" value="0" placeholder="0">
+            </label>
+          </div>
+          <label class="check-row" id="gst-on-charges-row">
+            <input type="checkbox" id="gst-on-charges-toggle" checked>
+            <span>Apply GST on Transport &amp; Loading</span>
+          </label>
+          <label class="check-row" id="roundoff-toggle-row">
+            <input type="checkbox" id="roundoff-toggle" checked>
+            <span>Round off the grand total to the nearest rupee</span>
+          </label>
+          <label class="field-label" style="margin-top:10px;">Delivery Man <span class="muted" style="font-weight:400;">— optional</span></label>
+          <input type="text" id="delivery-man-input" placeholder="e.g. Rahul">
+          <label class="field-label" style="margin-top:10px;">Vehicle No. <span class="muted" style="font-weight:400;">— optional</span></label>
+          <input type="text" id="vehicle-number-input" placeholder="e.g. MH 01 AB 1234">
+          <label class="field-label" style="margin-top:12px;">Location / Area <span class="muted" style="font-weight:400;">— optional, for area-wise reports</span></label>
+          <div id="billing-area-picker"></div>
+          <p class="muted" style="font-size:11px;margin-top:5px;">
+            Left blank, the customer's own area is used if they have one.
+          </p>
+          <label class="field-label" style="margin-top:10px;">Transportation <span class="muted" style="font-weight:400;">— optional, prints on the bill</span></label>
+          <input type="text" id="transport-mode-input" placeholder="e.g. By Road" list="transport-mode-list">
+          <datalist id="transport-mode-list">
+            <option value="By Road"></option>
+            <option value="By Rail"></option>
+            <option value="By Air"></option>
+            <option value="By Sea"></option>
+            <option value="Self Pickup"></option>
+            <option value="Hand Delivery"></option>
+          </datalist>
+          <label class="field-label" style="margin-top:10px;">Payment Due Date <span class="muted" style="font-weight:400;">— optional, for a credit bill</span></label>
+          <input type="date" id="due-date-input">
+          <label class="field-label" style="margin-top:10px;">Delivery Address</label>
+          <label class="check-row" id="delivery-same-row">
+            <input type="checkbox" id="delivery-same-as-billing" checked>
+            <span>Same as billing address</span>
+          </label>
+          <input type="text" id="delivery-address-input" placeholder="Leave blank to use the customer's address">
+          <label class="field-label" style="margin-top:10px;">Remarks <span class="muted" style="font-weight:400;">— optional</span></label>
+          <input type="text" id="remarks-input" placeholder="e.g. Handle with care">
+        </div>
+        <div class="card" id="challan-charge-total" style="display:none;margin-top:8px;"></div>
+
+        <!-- Everything else price-related lives here so Delivery Challan mode
+             can hide it in one move — a challan carries no rates, GST or totals. -->
+        <div id="billing-pricing">
+        <div class="section-title">Discount</div>
+        <div class="card">
+          <div class="chip-row" style="margin-bottom:8px;">
+            <button class="chip selected" data-disc="pct">%</button>
+            <button class="chip" data-disc="flat">₹ Flat</button>
+          </div>
+          <input type="number" id="discount-value" placeholder="0" min="0" value="0">
+        </div>
+
+        <div class="section-title">GST &amp; Compliance</div>
+        <div class="card">
+          <label class="check-row" style="margin-top:0;">
+            <input type="checkbox" id="gst-applicable-toggle">
+            <span>GST applicable</span>
+          </label>
+          <div class="switch-hint">Adds CGST + SGST or IGST to this bill.</div>
+
+          <label class="check-row">
+            <input type="checkbox" id="einvoice-wanted-toggle">
+            <span>Generate e-Invoice</span>
+          </label>
+          <div class="switch-hint">Checks everything the GST portal needs for an IRN.</div>
+
+          <label class="check-row">
+            <input type="checkbox" id="ewb-wanted-toggle">
+            <span>Generate e-Way Bill</span>
+          </label>
+          <div class="switch-hint">Checks the details a transport e-way bill needs.</div>
+
+          <p class="muted" style="font-size:11px;line-height:1.6;margin:10px 0 0;">
+            Nothing is checked and nothing is filed unless a switch above is on.</p>
+        </div>
+
+        <div id="gst-type-section">
+        <div class="section-title">GST Type</div>
+        <div class="card">
+          <div class="chip-row" id="gst-type-chips">
+            <button class="chip" data-gsttype="CGST_SGST">CGST + SGST (9% + 9%)</button>
+            <button class="chip" data-gsttype="IGST">IGST (18%)</button>
+          </div>
+        </div>
+        </div><!-- /#gst-type-section -->
+
+        <div class="section-title">Totals</div>
+        <div class="card" id="totals-card"></div>
+
+        <label class="field-label">Amount received (₹)</label>
+        <input type="number" id="advance-input" min="0" value="0">
+        <div class="switch-hint" id="advance-hint" style="margin-left:0;">Cash, UPI and Card fill this with the full amount. Change it for a part payment; anything left over goes to the customer's account.</div>
+
+        <div class="section-title">Payment method</div>
+        <div class="chip-row" id="payment-chips">
+          <button class="chip selected" data-pay="Cash">Cash</button>
+          <button class="chip" data-pay="UPI">UPI</button>
+          <button class="chip" data-pay="Card">Card</button>
+          <button class="chip" data-pay="Credit">Credit</button>
+        </div>
+        </div><!-- /#billing-pricing -->
+
+        <p class="muted" id="challan-note" style="display:none;font-size:12px;margin-top:14px;background:var(--bg-outer);border:1px solid var(--border);border-radius:9px;padding:10px 12px;">📦 <strong>Delivery Challan</strong> — no prices, GST or totals. Stock is still reduced because the goods are leaving the shop. You can raise a priced Tax Invoice for these items separately.</p>
+
+        <!-- Challan only: decide here whether the printed copy carries rates,
+             instead of having to save first and find the same toggle in the
+             preview. Purely a PRINT choice — the layout, paper size and the
+             stored document are identical either way; only the rate and
+             amount cells are left blank. -->
+        <div id="billing-challan-rate" style="display:none;margin-top:12px;">
+          <label class="field-label">Print this challan</label>
+          <div class="chip-row" style="margin-top:0;">
+            <button class="chip" data-bill-challan-rate="false">Without Rate</button>
+            <button class="chip" data-bill-challan-rate="true">With Rate</button>
+          </div>
+          <p class="muted" style="font-size:11px;margin-top:6px;">Same format and size either way — “Without Rate” just leaves the rate and amount columns blank to fill in by hand.</p>
+        </div>
+
+        <div style="margin-top:16px;display:flex;flex-direction:column;gap:8px;">
+          <button class="btn btn-primary" id="complete-sale-btn">Complete Sale &amp; Update Stock</button>
+          <button class="btn btn-outline" id="preview-invoice-btn">Preview / Print Invoice</button>
+        </div>
+        <p class="muted" style="font-size:11px;text-align:center;margin-top:8px;">Choose A5 or A4 paper size inside the invoice preview.</p>
+      </div>
+
+      <!-- INVENTORY -->
+      <div class="screen" id="screen-inventory">
+        <div class="doctype-toggle" id="inv-location-toggle" style="margin-top:0;"></div>
+        <div class="searchbar" style="margin-top:10px;">
+          <span>&#128269;</span><input type="text" id="inv-search" placeholder="Search SKU or product">
+          <button class="gold-fab" id="inv-add-btn">+</button>
+        </div>
+        <div class="chip-row" style="margin-top:10px;" id="inv-stock-filter">
+          <button class="chip selected" data-inv-stock-filter="all">All</button>
+          <button class="chip" data-inv-stock-filter="low">Low Stock</button>
+          <button class="chip" data-inv-stock-filter="out">Out of Stock</button>
+        </div>
+        <div class="searchbar" style="margin-top:10px;">
+          <span>&#128269;</span><input type="text" id="brand-filter-search" placeholder="Search brand">
+        </div>
+        <div class="chip-row" style="margin-top:6px;" id="brand-filter"></div>
+        <div style="display:flex;align-items:center;justify-content:space-between;margin:8px 0;">
+          <div class="muted" style="font-size:11.5px;" id="product-count"></div>
+          <button class="chip" id="inv-print-btn">🖨️ Print Stock</button>
+        </div>
+        <div id="inventory-list"></div>
+      </div>
+
+      <!-- CUSTOMERS / SUPPLIERS -->
+      <div class="screen" id="screen-customers">
+        <div class="chip-row" style="margin-top:0;" id="party-mode-chips">
+          <button class="chip selected" data-party-mode="customer">Customers</button>
+          <button class="chip" data-party-mode="supplier">Suppliers</button>
+        </div>
+        <div class="searchbar" style="margin-top:10px;">
+          <span>&#128269;</span><input type="text" id="cust-search" placeholder="Search name, phone or GST">
+          <button class="gold-fab" id="cust-add-btn">+</button>
+        </div>
+        <div id="customers-list" style="margin-top:10px;"></div>
+      </div>
+
+      <!-- REPORTS -->
+      <div class="screen" id="screen-reports">
+        <div class="searchbar" style="margin-top:0;margin-bottom:10px;">
+          <span>🔍</span>
+          <input type="text" id="doc-number-search" placeholder="Find by document number — e.g. SP0000005, SQ0000012">
+        </div>
+        <div class="chip-row" style="margin-top:0;" id="report-chips">
+          <button class="chip selected" data-report="Sales">Sales</button>
+          <button class="chip" data-report="GST">GST</button>
+          <button class="chip" data-report="Stock">Stock</button>
+          <button class="chip" data-report="Customer">Customer</button>
+          <button class="chip" data-report="Purchase">Purchase</button>
+          <button class="chip" data-report="Challan">Challan</button>
+          <button class="chip" data-report="Orders">Orders</button>
+          <button class="chip" data-report="PurchaseOrders">Purchase Orders</button>
+          <button class="chip" data-report="TaxInvoice">Tax Invoice</button>
+          <button class="chip" data-report="PurchaseBill">Purchase Bill</button>
+          <button class="chip" data-report="Salesman">Salesman-wise</button>
+          <button class="chip" data-report="Brand">Brand-wise</button>
+          <button class="chip" data-report="Area">Area-wise</button>
+          <button class="chip" data-report="Party">Party-wise</button>
+          <button class="chip" data-report="PartyProduct">Party-wise Product</button>
+          <button class="chip owner-only" data-report="Profit">Profit</button>
+          <button class="chip owner-only" data-report="ProfitByInvoice">Profit per Invoice</button>
+          <button class="chip" data-report="Supplier">Supplier</button>
+          <button class="chip" data-report="SalePayments">Sale Payments</button>
+          <button class="chip" data-report="PurchasePayments">Purchase Payments</button>
+          <button class="chip" data-report="LocationStock">Shop / Warehouse Stock</button>
+          <button class="chip" data-report="Transfers">Transfers</button>
+          <button class="chip" data-report="DailyMovement">Daily Movement</button>
+          <button class="chip owner-only" data-report="BalanceSheet">Balance Sheet</button>
+          <button class="chip owner-only" data-report="ProfitLoss">Profit &amp; Loss</button>
+        </div>
+        <!-- Period filter. Hidden by renderReport() on the stock/dues reports,
+             which are point-in-time balances a date range can't meaningfully
+             narrow. Defaults to All Time so reports keep their full history
+             until a period is actually chosen. -->
+        <div id="report-date-bar" style="margin-top:10px;">
+          <div class="chip-row" style="margin-top:0;" id="report-period-chips">
+            <button class="chip selected" data-period="all">All Time</button>
+            <button class="chip" data-period="today">Today</button>
+            <button class="chip" data-period="yesterday">Yesterday</button>
+            <button class="chip" data-period="7">Last 7 Days</button>
+            <button class="chip" data-period="30">Last 30 Days</button>
+            <button class="chip" data-period="thismonth">This Month</button>
+            <button class="chip" data-period="lastmonth">Last Month</button>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;margin-top:8px;">
+            <label class="dim" style="flex:1;min-width:120px;"><span>Month</span>
+              <input type="month" id="rep-month"></label>
+            <label class="dim" style="flex:1;min-width:120px;"><span>From</span>
+              <input type="date" id="rep-from"></label>
+            <label class="dim" style="flex:1;min-width:120px;"><span>To</span>
+              <input type="date" id="rep-to"></label>
+            <button class="btn btn-outline" id="rep-clear-range" style="flex:0 0 auto;">Clear</button>
+          </div>
+          <div class="muted" id="rep-range-label" style="font-size:11.5px;margin-top:6px;"></div>
+        </div>
+
+        <!-- Only meaningful on the Challan report; shown/hidden by renderReport(). -->
+        <div class="chip-row" style="margin-top:10px;display:none;" id="challan-ack-filter">
+          <button class="chip selected" data-ack-filter="all">All Challans</button>
+          <button class="chip" data-ack-filter="pending">🟡 Pending Acknowledgement</button>
+          <button class="chip" data-ack-filter="received">🟢 Received Challans</button>
+        </div>
+        <div class="card" id="report-body" style="margin-top:10px;"></div>
+        <div class="section-title">Print &amp; Export</div>
+        <div class="pq-actionbar">
+          <div id="report-export-note" class="muted"></div>
+          <div class="pq-actionbar-btns">
+            <button class="btn btn-gold" id="report-print-btn">&#128424; Print / Preview</button>
+            <button class="btn btn-outline" id="export-csv-btn">&#128202; Excel</button>
+          </div>
+        </div>
+        <p class="muted" style="font-size:11px;margin-top:8px;">
+          Preview opens with paper size, portrait or landscape, which columns to show, and
+          Print / PDF / Excel / CSV — using the report and date range currently on screen.
+        </p>
+      </div>
+
+      <!-- CASH BOOK -->
+      <!-- Cloud backups: what is in the bucket, and clearing what is not wanted. -->
+      <div class="screen" id="screen-permissions">
+        <a href="#" class="muted back-link" data-goto="home" style="font-size:12px;font-weight:700;">&larr; Back to Home</a>
+        <div class="section-title" style="margin-top:10px;">Staff Access</div>
+        <div id="permissions-body"></div>
+      </div>
+
+      <div class="screen" id="screen-backups">
+        <div id="backups-body"></div>
+      </div>
+
+      <!-- Reminders: nothing stored, all worked out from the books. Bill it or
+           deliver it and the line goes on its own. -->
+      <div class="screen" id="screen-alerts">
+        <div id="alerts-body"></div>
+      </div>
+
+      <!-- Notepad: typed text and pen strokes in the same note. -->
+      <div class="screen" id="screen-notes">
+        <div class="searchbar" style="margin-top:0;">
+          <span>&#128269;</span>
+          <input type="text" id="notes-q" placeholder="Search notes">
+        </div>
+        <button class="btn btn-primary" id="note-new" style="margin-top:10px;">+ New note</button>
+        <div id="notes-body" style="margin-top:10px;"></div>
+      </div>
+
+      <!-- Delivery & Dispatch. Lands on the area-wise board because that is
+           the question the dispatcher opens the app to answer: how many
+           deliveries are going where today. Everything else in the module
+           hangs off the buttons at the top. -->
+      <div class="screen" id="screen-delivery">
+        <div class="chip-row" id="dv-modes" style="margin-top:0;">
+          <button class="chip selected" data-dv-mode="board">Dispatch Board</button>
+          <button class="chip" data-dv-mode="dispatches">Dispatches</button>
+          <button class="chip" data-dv-mode="deliveries">Deliveries</button>
+          <button class="chip" data-dv-mode="reports">Reports</button>
+          <button class="chip" data-dv-mode="areas">Areas</button>
+          <button class="chip" data-dv-mode="routes">Routes</button>
+        </div>
+        <div id="dv-filters" style="margin-top:10px;"></div>
+        <div id="dv-body" style="margin-top:10px;"></div>
+      </div>
+
+      <div class="screen" id="screen-cashbook">
+        <!-- A month at a glance: a dot marks every day that has entries, so
+             the days worth opening are visible without paging through. Drawn
+             by renderCashCalendar(); everything below it is unchanged. -->
+        <div class="card cb-cal" id="cb-calendar" style="margin-top:0;"></div>
+        <div class="card" id="cashbook-summary" style="margin-top:0;"></div>
+
+        <!-- Searching looks across EVERY date, not just the range below —
+             see the note rendered into #cashbook-summary while a search is
+             active. -->
+        <div class="searchbar" style="margin-top:10px;">
+          <span>&#128269;</span>
+          <input type="text" id="cb-search" placeholder="Search party, category or remarks — any date">
+        </div>
+
+        <div class="charge-grid" style="margin-top:10px;">
+          <label class="dim"><span>From</span><input type="date" id="cb-filter-from"></label>
+          <label class="dim"><span>To</span><input type="date" id="cb-filter-to"></label>
+        </div>
+        <div style="display:flex;gap:8px;margin-top:8px;">
+          <button class="btn btn-outline" id="cb-filter-today" style="flex:1;">Today</button>
+          <button class="btn btn-outline" id="cb-filter-clear" style="flex:1;">All</button>
+        </div>
+
+        <div style="display:flex;gap:8px;margin-top:14px;">
+          <button class="btn btn-gold" id="cb-add-in" style="flex:1;">+ Cash In</button>
+          <button class="btn btn-outline" id="cb-add-out" style="flex:1;border-color:var(--danger);color:var(--danger);">+ Cash Out</button>
+        </div>
+
+        <div class="section-title">Ledger</div>
+        <div class="card" id="cashbook-list"></div>
+
+        <div style="display:flex;gap:8px;margin-top:12px;">
+          <button class="btn btn-outline" id="cb-print-btn" style="flex:1;">Print</button>
+          <button class="btn btn-outline" id="cb-export-btn" style="flex:1;">Export Excel (.xlsx)</button>
+        </div>
+      </div>
+
+      <!-- BANK BOOK -->
+      <div class="screen" id="screen-bankbook">
+        <a href="#" id="bb-back-link" class="muted" style="font-size:12px;font-weight:700;">&larr; Back to Home</a>
+
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:10px;">
+          <div class="section-title" style="margin:0;">Accounts</div>
+          <a href="#" id="bb-manage-accounts-link" style="font-size:12px;font-weight:700;">Manage Accounts</a>
+        </div>
+        <div class="chip-row" id="bb-account-chips"></div>
+
+        <div class="card" id="bankbook-summary" style="margin-top:10px;"></div>
+
+        <!-- Searches the SELECTED account across every date — see the note
+             rendered into #bankbook-summary while a search is active. -->
+        <div class="searchbar" style="margin-top:10px;">
+          <span>&#128269;</span>
+          <input type="text" id="bb-search" placeholder="Search party, cheque/ref no., category or remarks">
+        </div>
+
+        <div class="charge-grid" style="margin-top:10px;">
+          <label class="dim"><span>From</span><input type="date" id="bb-filter-from"></label>
+          <label class="dim"><span>To</span><input type="date" id="bb-filter-to"></label>
+        </div>
+        <div style="display:flex;gap:8px;margin-top:8px;">
+          <button class="btn btn-outline" id="bb-filter-today" style="flex:1;">Today</button>
+          <button class="btn btn-outline" id="bb-filter-clear" style="flex:1;">All</button>
+        </div>
+
+        <button class="btn btn-gold" id="bb-add-entry" style="margin-top:14px;">+ New Entry</button>
+
+        <div class="section-title">Ledger</div>
+        <div class="card" id="bankbook-list"></div>
+
+        <div style="display:flex;gap:8px;margin-top:12px;">
+          <button class="btn btn-outline" id="bb-print-btn" style="flex:1;">Print</button>
+          <button class="btn btn-outline" id="bb-export-btn" style="flex:1;">Export Excel (.xlsx)</button>
+        </div>
+      </div>
+
+      <!-- CUSTOMER INQUIRY BOOK -->
+      <div class="screen" id="screen-inquiries">
+        <a href="#" id="inq-back-link" class="muted" style="font-size:12px;font-weight:700;">&larr; Back to Home</a>
+        <div class="section-title" style="margin-top:10px;">Customer Inquiry Book</div>
+        <div class="chip-row" id="inq-status-chips"></div>
+        <button class="btn btn-gold" id="inq-add-btn" style="margin-top:12px;">+ New Inquiry</button>
+        <div class="section-title">Inquiries</div>
+        <div class="card" id="inquiries-list"></div>
+      </div>
+
+      <!-- ============ ACCOUNTS ============
+           A hub, not a new set of features. Receipts, Payments, Bank Entry
+           and Ledger open the flows that already exist rather than growing
+           second copies of them; only Other Income and Other Expenses are
+           screens in their own right. -->
+      <div class="screen" id="screen-accounts">
+        <a href="#" id="acc-back-link" class="muted" style="font-size:12px;font-weight:700;">&larr; Back to Home</a>
+        <div class="section-title" style="margin-top:10px;">Accounts</div>
+        <div class="quick-actions">
+          <button class="qa-btn" id="acc-receipts"><span class="ic">&#128176;</span>Receipts</button>
+          <button class="qa-btn" id="acc-payments"><span class="ic">&#128184;</span>Payments</button>
+          <button class="qa-btn" id="acc-other-income"><span class="ic">&#128229;</span>Other Income</button>
+          <button class="qa-btn" id="acc-other-expenses"><span class="ic">&#128228;</span>Other Expenses</button>
+          <button class="qa-btn" id="acc-bank-entry"><span class="ic">&#127974;</span>Bank Entry</button>
+          <button class="qa-btn" id="acc-outstanding"><span class="ic">&#9203;</span>Outstanding</button>
+          <button class="qa-btn" id="acc-ewb"><span class="ic">&#128667;</span>E-Way Bill</button>
+          <button class="qa-btn" id="acc-ledger"><span class="ic">&#128210;</span>Ledger</button>
+          <button class="qa-btn" id="acc-fyear" style="display:none;"><span class="ic">&#128197;</span>Financial Year</button>
+        </div>
+
+        <div class="section-title">This Month</div>
+        <div class="stat-grid">
+          <div class="stat-card plain"><div class="label">Other Income</div><div class="value" id="acc-stat-income">₹0</div></div>
+          <div class="stat-card plain"><div class="label">Other Expenses</div><div class="value red" id="acc-stat-expense">₹0</div></div>
+          <div class="stat-card plain"><div class="label">Cash Balance</div><div class="value" id="acc-stat-cash">₹0</div></div>
+          <div class="stat-card plain"><div class="label">Bank Balance</div><div class="value" id="acc-stat-bank">₹0</div></div>
+        </div>
+        <p class="muted" style="font-size:11px;margin-top:10px;">
+          Other Income and Other Expenses are money in and out that is <strong>not</strong> a customer
+          receipt or a supplier payment — collecting a debt is not income. Everything entered here
+          lands on its own line in Reports &rarr; Profit &amp; Loss.
+        </p>
+      </div>
+
+      <!-- ============ OTHER INCOME / OTHER EXPENSES ============
+           One screen, two modes — the two differ only in which side of the
+           ledger they read and which category list they offer, so a single
+           renderer keeps them from drifting apart. -->
+      <!-- ============ OUTSTANDING ============
+           A module of its own, deliberately not folded into Ledger or the
+           Reports screen: this answers one question only — who owes money
+           right now, and how much. Anything already settled is absent. -->
+      <!-- ============ E-WAY BILL ============
+           Its own module. The dashboard counts are derived on read, so a
+           bill that expired overnight reads as expired without anything
+           having run. -->
+      <div class="screen" id="screen-ewb">
+        <a href="#" id="ewb-back-link" class="muted" style="font-size:12px;font-weight:700;">&larr; Back to Accounts</a>
+
+        <div id="ewb-provider-note" class="pm-warn" style="margin-top:10px;"></div>
+
+        <div class="stat-grid" id="ewb-tiles"></div>
+
+        <div class="chip-row" style="margin-top:12px;overflow-x:auto;">
+          <button class="chip selected" data-ewb-status="">All</button>
+          <button class="chip" data-ewb-status="Draft">Drafts</button>
+          <button class="chip" data-ewb-status="Generated">Generated</button>
+          <button class="chip" data-ewb-status="Expired">Expired</button>
+          <button class="chip" data-ewb-status="Failed">Failed</button>
+          <button class="chip" data-ewb-status="Cancelled">Cancelled</button>
+        </div>
+
+        <div class="searchbar" style="margin-top:10px;">
+          <span>&#128269;</span>
+          <input type="text" id="ewb-search" placeholder="Search EWB no., invoice, party or vehicle">
+        </div>
+        <div class="pm-filter-grid" style="margin-top:8px;">
+          <label class="pm-field"><span>From</span><input type="date" id="ewb-from"></label>
+          <label class="pm-field"><span>To</span><input type="date" id="ewb-to"></label>
+        </div>
+
+        <div id="ewb-list"></div>
+      </div>
+
+      <div class="screen" id="screen-outstanding">
+        <a href="#" id="os-back-link" class="muted" style="font-size:12px;font-weight:700;">&larr; Back to Accounts</a>
+
+        <div class="chip-row" style="margin-top:10px;">
+          <button class="chip selected" data-os-side="customer">Customer / Debitor</button>
+          <button class="chip" data-os-side="supplier">Supplier / Creditor</button>
+        </div>
+
+        <div class="searchbar" style="margin-top:10px;">
+          <span>&#128269;</span>
+          <input type="text" id="os-search" placeholder="Search party by name or phone">
+        </div>
+
+        <div class="card" id="os-total-card" style="padding:12px 14px;margin-top:10px;">
+          <div class="muted" style="font-size:11px;font-weight:700;" id="os-total-label">TOTAL RECEIVABLE</div>
+          <div style="font-size:22px;font-weight:800;" id="os-total-amt">&#8377;0.00</div>
+          <div class="muted" style="font-size:11px;" id="os-total-sub"></div>
+        </div>
+
+        <div class="pq-actionbar">
+          <div class="pq-actionbar-btns">
+            <button class="btn btn-gold" id="os-print-btn">&#128424; Print / PDF / Excel</button>
+          </div>
+        </div>
+
+        <div id="os-list"></div>
+      </div>
+
+      <div class="screen" id="screen-otherledger">
+        <a href="#" id="ol-back-link" class="muted" style="font-size:12px;font-weight:700;">&larr; Back to Accounts</a>
+        <div class="section-title" style="margin-top:10px;" id="ol-title">Other Income</div>
+        <div class="chip-row" id="ol-period-chips">
+          <button class="chip selected" data-ol-period="month">This Month</button>
+          <button class="chip" data-ol-period="lastmonth">Last Month</button>
+          <button class="chip" data-ol-period="year">This Year</button>
+          <button class="chip" data-ol-period="all">All</button>
+        </div>
+        <button class="btn btn-gold" id="ol-add-btn" style="margin-top:12px;">+ Add Entry</button>
+        <div class="section-title">By Category</div>
+        <div class="card" id="ol-by-category"></div>
+        <div class="section-title">Entries</div>
+        <div class="card" id="ol-list"></div>
+      </div>
+
+      <!-- ============ FINANCIAL YEAR ============
+           Closing a year here does not move a single balance — stock, dues,
+           cash and bank already run on unbroken into 1 April. What it does is
+           record what the year closed at, and stop the year changing after it
+           has been filed. The screen says so plainly, because an owner who
+           expects a "carry forward" needs to know why nothing appeared to
+           happen. -->
+      <div class="screen" id="screen-fyear">
+        <a href="#" id="fy-back-link" class="muted" style="font-size:12px;font-weight:700;">&larr; Back to Accounts</a>
+        <div class="section-title" style="margin-top:10px;">Financial Year</div>
+
+        <div class="card" id="fy-current" style="padding:14px;"></div>
+
+        <div class="section-title">All Years</div>
+        <div class="card" id="fy-list"></div>
+
+        <p class="muted" style="font-size:11px;margin-top:10px;line-height:1.6;">
+          <strong>Closing a year does not move any balance.</strong> Stock, customer dues, supplier
+          dues, cash and bank continue into the new year exactly as they are — there is nothing to
+          carry forward. Closing records what the year finished at, so you can always see the
+          31&nbsp;March position again, and it locks the year so the figures you filed cannot change.
+          Bills, reports and exports for a closed year keep working as normal.
+        </p>
+      </div>
+
+      <!-- Closing preview. Shows exactly what will be recorded, before it is. -->
+      <div class="screen" id="screen-fyclose">
+        <a href="#" id="fyc-back-link" class="muted" style="font-size:12px;font-weight:700;">&larr; Back</a>
+        <div class="section-title" style="margin-top:10px;" id="fyc-title">Close Financial Year</div>
+        <div class="card" id="fyc-summary" style="padding:14px;"></div>
+        <div class="section-title">What will be recorded</div>
+        <div class="card" id="fyc-lines"></div>
+        <div id="fyc-actions" style="margin-top:14px;"></div>
+      </div>
+
+      <!-- ============ PRINT MANAGEMENT & SEARCH ============
+           Every document type keeps its own templates. The two panes are
+           one screen because finding a document and choosing how it prints
+           are the same task, done in that order. -->
+      <!-- CHEQUE PRINTING — pre-printed stationery, so this is a coordinate
+           problem, not a layout one. See renderCheque() in app.js. -->
+      <div class="screen" id="screen-cheque">
+        <a href="#" id="chq-back-link" class="muted" style="font-size:12px;font-weight:700;">&larr; Back to Home</a>
+        <div id="cheque-body"></div>
+      </div>
+
+      <div class="screen" id="screen-printmgr">
+        <a href="#" id="pm-back-link" class="muted" style="font-size:12px;font-weight:700;">&larr; Back to Home</a>
+        <div class="section-title" style="margin-top:10px;">Print Management</div>
+        <div class="chip-row">
+          <button class="chip selected" data-pm-tab="search">Search &amp; Print</button>
+          <button class="chip" data-pm-tab="templates">Templates</button>
+        </div>
+
+        <div id="pm-search-pane">
+          <div class="card" id="pm-filters" style="padding:12px;margin-top:10px;"></div>
+          <div class="section-title">Results</div>
+          <div class="card" id="pm-results"><div class="empty-hint">Set your filters and press Search.</div></div>
+        </div>
+
+        <div id="pm-templates-pane" style="display:none;">
+          <p class="muted" style="font-size:11px;margin:10px 0;">
+            Each document below keeps its own templates, page size, columns and wording.
+            Changing one never affects another.</p>
+          <div class="card" id="pm-doc-list"></div>
+        </div>
+      </div>
+
+      <!-- PRODUCT QUERY -->
+      <div class="screen" id="screen-pquery">
+        <a href="#" id="pq-back-link" class="muted" style="font-size:12px;font-weight:700;">&larr; Back to Home</a>
+        <div class="section-title" style="margin-top:10px;">Product Query</div>
+
+        <div class="card" style="padding:12px;">
+          <input id="pq-q" type="search" placeholder="Search name, code, barcode, brand, category, size…"
+                 style="width:100%;padding:11px 12px;font-size:15px;border:1px solid #d5d9e0;border-radius:8px;">
+          <div class="pq-searchbtns">
+            <button class="btn btn-gold" id="pq-search-btn">Search</button>
+            <button class="btn" id="pq-advanced-btn">Advanced &#9662;</button>
+          </div>
+
+          <div id="pq-advanced" style="display:none;margin-top:10px;border-top:1px solid #e6e9ee;padding-top:10px;">
+            <div class="pq-adv-grid">
+              <label>Product Name<input id="pq-name" type="text"></label>
+              <label>Code / SKU<input id="pq-code" type="text"></label>
+              <label>Barcode<input id="pq-barcode" type="text"></label>
+              <label>Brand<select id="pq-brand"></select></label>
+              <label>Category<select id="pq-category"></select></label>
+              <label>Sub-Category<select id="pq-subcategory"></select></label>
+              <label>Size / Dimension<input id="pq-size" type="text"></label>
+              <label>Location<select id="pq-location"></select></label>
+              <label>Stock<select id="pq-stockfilter">
+                <option value="">All</option>
+                <option value="inStock">In stock only</option>
+                <option value="outStock">Out of stock only</option>
+              </select></label>
+              <label>Movement From<input id="pq-from" type="date"></label>
+              <label>Movement To<input id="pq-to" type="date"></label>
+            </div>
+            <button class="btn" id="pq-clear-btn" style="margin-top:8px;">Clear all filters</button>
+          </div>
+        </div>
+
+        <div class="pq-actionbar">
+          <div id="pq-summary" class="muted"></div>
+          <div class="pq-actionbar-btns">
+            <button class="btn" id="pq-print-btn">&#128424; Print</button>
+            <button class="btn" id="pq-export-btn">&#128202; Excel</button>
+          </div>
+        </div>
+        <div class="card" id="pq-results" style="padding:0;overflow-x:auto;"></div>
+      </div>
+
+      <!-- PURCHASE ENTRY -->
+      <div class="screen" id="screen-purchase">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <a href="#" id="pur-back-link" class="muted" style="font-size:12px;font-weight:700;">&larr; Back to Home</a>
+          <a href="#" id="pur-clear-link" class="muted" style="font-size:12px;font-weight:700;">Clear Form</a>
+        </div>
+        <div id="pur-edit-mode-banner" style="display:none;"></div>
+        <!-- Previous / Next stepper, shown only while an existing purchase is
+             open for editing — so saved bills can be checked and corrected one
+             after another without going back to the list. -->
+        <div id="pur-bill-nav"></div>
+        <div class="doctype-toggle" id="pur-doctype-toggle">
+          <button class="doctype-btn selected" data-pur-doctype="purchase">🧾 Purchase Entry<small>with prices &amp; GST</small></button>
+          <button class="doctype-btn" data-pur-doctype="challan">📦 Purchase Challan<small>goods received, no prices</small></button>
+        </div>
+
+        <div class="section-title" style="margin-top:10px;">Supplier</div>
+        <div class="searchbar" style="margin-top:0;">
+          <span>&#128269;</span><input type="text" id="pur-supplier-search" placeholder="Search supplier by name or phone">
+        </div>
+        <div class="chip-row" id="pur-suppliers" style="margin-top:8px;"></div>
+        <div class="card" id="pur-supplier-info" style="display:none;margin-top:8px;font-size:12px;"></div>
+
+        <div class="section-title">Purchase Details</div>
+        <div class="card">
+          <div class="inv-flex" style="margin-bottom:10px;">
+            <span class="muted" id="pur-number-label">Purchase No.</span>
+            <span id="pur-number-display" style="font-weight:800;">—</span>
+          </div>
+          <div class="charge-grid">
+            <label class="dim"><span>Purchase Date</span><input type="date" id="pur-date"></label>
+            <label class="dim"><span>Supplier Invoice #</span><input type="text" id="pur-invoice-no" placeholder="e.g. INV-1234"></label>
+          </div>
+          <label class="field-label" style="margin-top:10px;">Stock goes to</label>
+          <div class="chip-row" id="pur-location-chips"></div>
+          <div id="pur-pricing">
+          <label class="field-label" style="margin-top:10px;">GST</label>
+          <div class="chip-row" id="pur-gst-enabled-chips">
+            <button class="chip selected" data-pur-gstenabled="true">GST Purchase</button>
+            <button class="chip" data-pur-gstenabled="false">Non-GST Purchase</button>
+          </div>
+          <div id="pur-type-section">
+          <label class="field-label" style="margin-top:10px;">Purchase Type</label>
+          <div class="chip-row" id="pur-type-chips">
+            <button class="chip selected" data-pur-type="Local">Local (CGST + SGST)</button>
+            <button class="chip" data-pur-type="Interstate">Interstate (IGST)</button>
+          </div>
+          </div><!-- /#pur-type-section -->
+          </div><!-- /#pur-pricing -->
+          <div id="pur-payment">
+          <label class="field-label" style="margin-top:10px;">Payment Type</label>
+          <div class="chip-row" id="pur-pay-chips">
+            <button class="chip" data-pur-pay="Cash">Cash</button>
+            <button class="chip" data-pur-pay="UPI">UPI</button>
+            <button class="chip" data-pur-pay="Bank">Bank</button>
+            <button class="chip selected" data-pur-pay="Credit">Credit</button>
+          </div>
+          <div id="pur-due-date-row" style="margin-top:10px;">
+            <label class="field-label">Due Date <span class="muted" style="font-weight:400;">— for credit purchases</span></label>
+            <input type="date" id="pur-due-date">
+          </div>
+          </div><!-- /#pur-payment -->
+          <label class="field-label" style="margin-top:10px;">Vehicle Number <span class="muted" style="font-weight:400;">— optional</span></label>
+          <input type="text" id="pur-vehicle" placeholder="e.g. MH 01 AB 1234">
+          <label class="field-label" style="margin-top:10px;">Transport Name <span class="muted" style="font-weight:400;">— optional</span></label>
+          <input type="text" id="pur-transport-name" placeholder="e.g. Shree Transport">
+          <label class="field-label" style="margin-top:10px;">LR Number <span class="muted" style="font-weight:400;">— optional</span></label>
+          <input type="text" id="pur-lr" placeholder="e.g. LR-5678">
+          <label class="field-label" style="margin-top:12px;">Location / Area <span class="muted" style="font-weight:400;">— optional, for area-wise reports</span></label>
+          <div id="pur-area-picker"></div>
+          <p class="muted" style="font-size:11px;margin-top:5px;">
+            Left blank, the supplier's own area is used if they have one.
+          </p>
+          <label class="field-label" style="margin-top:10px;">Notes / Remarks <span class="muted" style="font-weight:400;">— optional</span></label>
+          <input type="text" id="pur-remarks" placeholder="e.g. Damaged sheet replaced">
+        </div>
+
+        <div class="section-title">Purchase items</div>
+        <div class="card" id="pur-cart-list"><div class="empty-hint">No items yet. Pick from the products below.</div></div>
+
+        <div class="section-title">Add products</div>
+        <div class="searchbar">
+          <span>&#128269;</span><input type="text" id="pur-search" placeholder="Search name, brand or SKU">
+        </div>
+        <div class="card product-picker" id="pur-product-list"></div>
+
+        <div class="section-title">Charges</div>
+        <div class="card">
+          <div class="charge-grid">
+            <label class="dim">
+              <span>Transport <em>(₹)</em></span>
+              <input type="number" inputmode="decimal" step="any" min="0" id="pur-transport-input" value="0" placeholder="0">
+            </label>
+            <label class="dim">
+              <span>Loading / Unloading <em>(₹)</em></span>
+              <input type="number" inputmode="decimal" step="any" min="0" id="pur-loading-input" value="0" placeholder="0">
+            </label>
+          </div>
+          <label class="dim" style="margin-top:10px;">
+            <span>Other Charges <em>(₹)</em></span>
+            <input type="number" inputmode="decimal" step="any" min="0" id="pur-other-input" value="0" placeholder="0">
+          </label>
+          <label class="check-row" style="margin-top:10px;" id="pur-roundoff-row">
+            <input type="checkbox" id="pur-roundoff-toggle" checked>
+            <span>Round off the grand total to the nearest rupee</span>
+          </label>
+        </div>
+
+        <div class="section-title">Summary</div>
+        <div class="card" id="pur-totals-card"></div>
+
+        <div style="margin-top:16px;">
+          <button class="btn btn-primary" id="pur-save-btn">Save Purchase &amp; Update Stock</button>
+        </div>
+      </div>
+
+      <!-- PURCHASE ORDER -->
+      <div class="screen" id="screen-po">
+        <a href="#" id="po-back-link" class="muted" style="font-size:12px;font-weight:700;">&larr; Back to Home</a>
+        <div id="po-edit-mode-banner" style="display:none;"></div>
+
+        <div class="section-title" style="margin-top:10px;">Supplier</div>
+        <div class="searchbar" style="margin-top:0;">
+          <span>&#128269;</span><input type="text" id="po-supplier-search" placeholder="Search supplier by name or phone">
+        </div>
+        <div class="chip-row" id="po-suppliers" style="margin-top:8px;"></div>
+        <div class="card" id="po-supplier-info" style="display:none;margin-top:8px;font-size:12px;"></div>
+
+        <div class="section-title">Order for</div>
+        <div class="card">
+          <label class="field-label" style="margin-top:0;">Purchase Type</label>
+          <div class="chip-row" id="po-kind-chips">
+            <button class="chip selected" data-po-kind="General">Stock purchase</button>
+            <button class="chip" data-po-kind="AgainstCustomer">Against a customer order</button>
+          </div>
+
+          <div id="po-against-fields" style="display:none;">
+            <label class="field-label" style="margin-top:10px;">Salesman</label>
+            <input type="text" id="po-salesman" list="po-salesman-names" placeholder="Who took this order — e.g. Rahul">
+            <datalist id="po-salesman-names"></datalist>
+
+            <label class="field-label" style="margin-top:10px;">Sales Order <span class="muted" style="font-weight:400;">— optional</span></label>
+            <select id="po-so"></select>
+
+            <label class="field-label" style="margin-top:10px;">Against Party / Customer</label>
+            <input type="text" id="po-party-search" placeholder="Search customer by name or phone">
+            <div class="chip-row" id="po-parties" style="margin-top:8px;"></div>
+
+            <label class="field-label" style="margin-top:10px;">Required Delivery Date <span class="muted" style="font-weight:400;">— what the customer was promised</span></label>
+            <input type="date" id="po-required-date">
+          </div>
+        </div>
+
+        <div class="section-title">Order Details</div>
+        <div class="card">
+          <div class="inv-flex" style="margin-bottom:8px;">
+            <span class="muted" style="font-size:12px;">Purchase Order No.</span>
+            <span id="po-number-display" style="font-weight:800;">—</span>
+          </div>
+          <div class="charge-grid">
+            <label class="dim"><span>Date</span><input type="date" id="po-date"></label>
+            <label class="dim"><span>Expected Delivery</span><input type="date" id="po-expected-date"></label>
+          </div>
+          <label class="field-label" style="margin-top:10px;">Delivery Address <span class="muted" style="font-weight:400;">— optional</span></label>
+          <input type="text" id="po-delivery-address" placeholder="Where should this be delivered?">
+          <label class="field-label" style="margin-top:10px;">Purchase Type</label>
+          <div class="chip-row" id="po-type-chips">
+            <button class="chip selected" data-po-type="Local">Local (CGST + SGST)</button>
+            <button class="chip" data-po-type="Interstate">Interstate (IGST)</button>
+          </div>
+          <label class="field-label" style="margin-top:10px;">Payment Terms <span class="muted" style="font-weight:400;">— optional</span></label>
+          <input type="text" id="po-payment-terms" placeholder="e.g. Net 30">
+          <label class="field-label" style="margin-top:10px;">Delivery Terms <span class="muted" style="font-weight:400;">— optional</span></label>
+          <input type="text" id="po-delivery-terms" placeholder="e.g. FOB, Ex-Godown">
+          <label class="field-label" style="margin-top:10px;">Remarks <span class="muted" style="font-weight:400;">— optional</span></label>
+          <input type="text" id="po-remarks" placeholder="e.g. Confirm before dispatch">
+        </div>
+
+        <div class="section-title">Order items</div>
+        <div class="card" id="po-cart-list"><div class="empty-hint">No items yet. Pick from the products below.</div></div>
+
+        <div class="section-title">Add products</div>
+        <div class="chip-row" id="po-brand-chips" style="margin-top:2px;"></div>
+        <div class="searchbar">
+          <span>&#128269;</span><input type="text" id="po-search" placeholder="Search name, brand or SKU">
+        </div>
+        <div class="card product-picker" id="po-product-list"></div>
+
+        <div class="section-title">Charges</div>
+        <div class="card">
+          <div class="charge-grid">
+            <label class="dim">
+              <span>Freight <em>(₹)</em></span>
+              <input type="number" inputmode="decimal" step="any" min="0" id="po-freight-input" value="0" placeholder="0">
+            </label>
+            <label class="dim">
+              <span>Other Charges <em>(₹)</em></span>
+              <input type="number" inputmode="decimal" step="any" min="0" id="po-other-input" value="0" placeholder="0">
+            </label>
+          </div>
+          <label class="check-row" style="margin-top:10px;">
+            <input type="checkbox" id="po-roundoff-toggle" checked>
+            <span>Round off the grand total to the nearest rupee</span>
+          </label>
+        </div>
+
+        <div class="section-title">Summary</div>
+        <div class="card" id="po-totals-card"></div>
+
+        <div style="margin-top:16px;display:flex;flex-direction:column;gap:8px;">
+          <button class="btn btn-primary" id="po-save-btn">Save</button>
+          <button class="btn btn-outline" id="po-save-draft-btn">Save as Draft</button>
+        </div>
+      </div>
+
+      <!-- SALES QUOTATION -->
+      <div class="screen" id="screen-quotation">
+        <a href="#" id="quotation-back-link" class="muted" style="font-size:12px;font-weight:700;">&larr; Back to Home</a>
+        <div id="quotation-edit-mode-banner" style="display:none;"></div>
+
+        <div class="section-title" style="margin-top:10px;">Customer</div>
+        <div class="searchbar" style="margin-top:0;">
+          <span>&#128269;</span><input type="text" id="quotation-customer-search" placeholder="Search customer by name or phone">
+        </div>
+        <div class="chip-row" id="quotation-customers" style="margin-top:8px;"></div>
+        <div class="card" id="quotation-customer-info" style="display:none;margin-top:8px;font-size:12px;"></div>
+
+        <div class="section-title">Quotation Details</div>
+        <div class="card">
+          <div class="inv-flex" style="margin-bottom:10px;">
+            <span class="muted">Quotation No.</span>
+            <span id="quotation-number-display" style="font-weight:800;">—</span>
+          </div>
+          <div class="charge-grid">
+            <label class="dim"><span>Date</span><input type="date" id="quotation-date"></label>
+            <label class="dim"><span>Valid Until</span><input type="date" id="quotation-valid-until"></label>
+          </div>
+          <label class="field-label" style="margin-top:10px;">GST</label>
+          <div class="chip-row" id="quotation-gst-chips">
+            <button class="chip selected" data-quo-gstenabled="true">GST Quotation</button>
+            <button class="chip" data-quo-gstenabled="false">Non-GST Quotation</button>
+          </div>
+          <label class="field-label" style="margin-top:10px;" id="quotation-saletype-label">Sale Type</label>
+          <div class="chip-row" id="quotation-type-chips">
+            <button class="chip selected" data-quotation-type="Local">Local (CGST + SGST)</button>
+            <button class="chip" data-quotation-type="Interstate">Interstate (IGST)</button>
+          </div>
+          <label class="field-label" style="margin-top:10px;">Terms &amp; Conditions <span class="muted" style="font-weight:400;">— optional</span></label>
+          <textarea id="quotation-terms" rows="4" placeholder="e.g.&#10;1. 50% advance, balance on delivery&#10;2. Price valid for 7 days&#10;3. Delivery within 5 working days of confirmation"></textarea>
+          <label class="field-label" style="margin-top:10px;">Remarks <span class="muted" style="font-weight:400;">— optional</span></label>
+          <input type="text" id="quotation-remarks" placeholder="e.g. Price valid for 7 days">
+        </div>
+
+        <div class="section-title">Items</div>
+        <div class="card" id="quotation-cart-list"><div class="empty-hint">No items yet. Pick from the products below.</div></div>
+
+        <div class="section-title">Add products</div>
+        <div class="searchbar">
+          <span>&#128269;</span><input type="text" id="quotation-search" placeholder="Search name, brand or SKU">
+        </div>
+        <div class="card product-picker" id="quotation-product-list"></div>
+
+        <div class="section-title">Charges</div>
+        <div class="card">
+          <div class="charge-grid">
+            <label class="dim"><span>Discount</span>
+              <div class="chip-row" id="quotation-disc-type-chips" style="margin-top:4px;">
+                <button class="chip sm selected" data-quotation-disc-type="pct">%</button>
+                <button class="chip sm" data-quotation-disc-type="flat">₹</button>
+              </div>
+            </label>
+            <label class="dim"><span>Discount Value</span><input type="number" inputmode="decimal" step="any" min="0" id="quotation-disc-value" value="0" placeholder="0"></label>
+          </div>
+          <div class="charge-grid" style="margin-top:10px;">
+            <label class="dim"><span>Transport <em>(₹)</em></span><input type="number" inputmode="decimal" step="any" min="0" id="quotation-transport-input" value="0" placeholder="0"></label>
+            <label class="dim"><span>Loading <em>(₹)</em></span><input type="number" inputmode="decimal" step="any" min="0" id="quotation-loading-input" value="0" placeholder="0"></label>
+          </div>
+          <label class="check-row" style="margin-top:10px;">
+            <input type="checkbox" id="quotation-gst-on-charges-toggle" checked>
+            <span>Apply GST on Transport/Loading too</span>
+          </label>
+          <label class="check-row" style="margin-top:6px;">
+            <input type="checkbox" id="quotation-roundoff-toggle" checked>
+            <span>Round off the grand total to the nearest rupee</span>
+          </label>
+        </div>
+
+        <div class="section-title">Summary</div>
+        <div class="card" id="quotation-totals-card"></div>
+
+        <div style="margin-top:16px;display:flex;flex-direction:column;gap:8px;">
+          <button class="btn btn-primary" id="quotation-save-btn">Save &amp; Send</button>
+          <button class="btn btn-outline" id="quotation-save-draft-btn">Save as Draft</button>
+        </div>
+      </div>
+
+      <!-- SELECTION SLIP -->
+      <div class="screen" id="screen-selection">
+        <a href="#" id="selection-back-link" class="muted" style="font-size:12px;font-weight:700;">&larr; Back to Home</a>
+        <div id="selection-edit-mode-banner" style="display:none;"></div>
+
+        <div class="section-title" style="margin-top:10px;">Designs Selected</div>
+        <datalist id="selection-design-list"></datalist>
+        <div class="card" id="selection-rows"></div>
+        <div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap;">
+          <button class="btn btn-outline" id="selection-add-row-btn">+ Add a design</button>
+          <button class="btn btn-outline" id="selection-clear-btn">Clear all</button>
+        </div>
+        <div class="card" id="selection-total-card" style="margin-top:8px;"></div>
+
+        <div class="section-title">Add from your products</div>
+        <div class="searchbar">
+          <span>&#128269;</span><input type="text" id="selection-search" placeholder="Search name, brand or SKU">
+        </div>
+        <div class="card product-picker" id="selection-product-list"></div>
+
+        <div class="section-title">Party</div>
+        <div class="searchbar" style="margin-top:0;">
+          <span>&#128269;</span><input type="text" id="selection-customer-search" placeholder="Search an existing customer by name or phone">
+        </div>
+        <div class="chip-row" id="selection-customers" style="margin-top:8px;"></div>
+        <div class="card" style="margin-top:8px;">
+          <div class="charge-grid">
+            <label class="dim"><span>Customer Name</span><input type="text" id="selection-customer-name" placeholder="e.g. Zohra maam"></label>
+            <label class="dim"><span>Contact</span><input type="tel" inputmode="tel" id="selection-contact" placeholder="10-digit mobile"></label>
+          </div>
+          <label class="field-label" style="margin-top:10px;">Sent by <span class="muted" style="font-weight:400;">&mdash; optional</span></label>
+          <div class="chip-row" id="selection-referrer-chips">
+            <button class="chip sm" data-selection-referrer="">Nobody</button>
+            <button class="chip sm" data-selection-referrer="Architect">Architect</button>
+            <button class="chip sm" data-selection-referrer="Interior Designer">Interior Designer</button>
+            <button class="chip sm" data-selection-referrer="Contractor">Contractor</button>
+          </div>
+          <div class="charge-grid" style="margin-top:8px;">
+            <label class="dim"><span>Their Name</span><input type="text" id="selection-referrer-name" placeholder="e.g. Rahul"></label>
+            <label class="dim"><span>Their Contact</span><input type="tel" inputmode="tel" id="selection-referrer-contact" placeholder="Mobile"></label>
+          </div>
+          <label class="field-label" style="margin-top:10px;">Site Address <span class="muted" style="font-weight:400;">&mdash; optional</span></label>
+          <input type="text" id="selection-site-address" placeholder="Where the goods are going">
+        </div>
+
+        <div class="section-title">Slip Details</div>
+        <div class="card">
+          <div class="inv-flex" style="margin-bottom:10px;">
+            <span class="muted">Slip No.</span>
+            <span id="selection-number-display" style="font-weight:800;">&mdash;</span>
+          </div>
+          <div class="charge-grid">
+            <label class="dim"><span>Date</span><input type="date" id="selection-date"></label>
+            <label class="dim"><span>Salesman</span><input type="text" id="selection-salesman" list="selection-salesman-list" placeholder="Who attended them"></label>
+          </div>
+          <datalist id="selection-salesman-list"></datalist>
+          <div class="charge-grid" style="margin-top:10px;">
+            <label class="dim"><span>Salesman Contact</span><input type="tel" inputmode="tel" id="selection-salesman-contact" placeholder="Mobile"></label>
+          </div>
+          <label class="field-label" style="margin-top:10px;">Remarks <span class="muted" style="font-weight:400;">&mdash; optional</span></label>
+          <input type="text" id="selection-remarks" placeholder="e.g. wants to see 12mm samples next week">
+        </div>
+
+        <div style="margin-top:16px;display:flex;flex-direction:column;gap:8px;">
+          <button class="btn btn-primary" id="selection-save-btn">Save Slip</button>
+          <button class="btn btn-outline" id="selection-list-btn">Open the Slip Book</button>
+        </div>
+      </div>
+
+      <!-- SALES ORDER -->
+      <div class="screen" id="screen-so">
+        <a href="#" id="so-back-link" class="muted" style="font-size:12px;font-weight:700;">&larr; Back to Home</a>
+        <div id="so-edit-mode-banner" style="display:none;"></div>
+
+        <div class="section-title" style="margin-top:10px;">Customer</div>
+        <div class="searchbar" style="margin-top:0;">
+          <span>&#128269;</span><input type="text" id="so-customer-search" placeholder="Search customer by name or phone">
+        </div>
+        <div class="chip-row" id="so-customers" style="margin-top:8px;"></div>
+        <div class="card" id="so-customer-info" style="display:none;margin-top:8px;font-size:12px;"></div>
+
+        <div class="section-title">Order Details</div>
+        <div class="card">
+          <div class="inv-flex" style="margin-bottom:8px;">
+            <span class="muted" style="font-size:12px;">Sales Order No.</span>
+            <span id="so-number-display" style="font-weight:800;">—</span>
+          </div>
+          <div class="charge-grid">
+            <label class="dim"><span>Date</span><input type="date" id="so-date"></label>
+            <label class="dim"><span>Expected Delivery</span><input type="date" id="so-expected-date"></label>
+          </div>
+          <label class="field-label" style="margin-top:10px;">Delivery Address <span class="muted" style="font-weight:400;">— optional</span></label>
+          <input type="text" id="so-delivery-address" placeholder="Where should this be delivered?">
+          <label class="field-label" style="margin-top:10px;">Sale Type</label>
+          <div class="chip-row" id="so-type-chips">
+            <button class="chip selected" data-so-type="Local">Local (CGST + SGST)</button>
+            <button class="chip" data-so-type="Interstate">Interstate (IGST)</button>
+          </div>
+          <label class="field-label" style="margin-top:10px;">Remarks <span class="muted" style="font-weight:400;">— optional</span></label>
+          <input type="text" id="so-remarks" placeholder="e.g. Confirm before dispatch">
+        </div>
+
+        <div class="section-title">Items</div>
+        <div class="card" id="so-cart-list"><div class="empty-hint">No items yet. Pick from the products below.</div></div>
+
+        <div class="section-title">Add products</div>
+        <div class="searchbar">
+          <span>&#128269;</span><input type="text" id="so-search" placeholder="Search name, brand or SKU">
+        </div>
+        <div class="card product-picker" id="so-product-list"></div>
+
+        <div class="section-title">Charges</div>
+        <div class="card">
+          <div class="charge-grid">
+            <label class="dim"><span>Discount</span>
+              <div class="chip-row" id="so-disc-type-chips" style="margin-top:4px;">
+                <button class="chip sm selected" data-so-disc-type="pct">%</button>
+                <button class="chip sm" data-so-disc-type="flat">₹</button>
+              </div>
+            </label>
+            <label class="dim"><span>Discount Value</span><input type="number" inputmode="decimal" step="any" min="0" id="so-disc-value" value="0" placeholder="0"></label>
+          </div>
+          <div class="charge-grid" style="margin-top:10px;">
+            <label class="dim"><span>Transport <em>(₹)</em></span><input type="number" inputmode="decimal" step="any" min="0" id="so-transport-input" value="0" placeholder="0"></label>
+            <label class="dim"><span>Loading <em>(₹)</em></span><input type="number" inputmode="decimal" step="any" min="0" id="so-loading-input" value="0" placeholder="0"></label>
+          </div>
+          <label class="check-row" style="margin-top:10px;">
+            <input type="checkbox" id="so-gst-on-charges-toggle" checked>
+            <span>Apply GST on Transport/Loading too</span>
+          </label>
+          <label class="check-row" style="margin-top:6px;">
+            <input type="checkbox" id="so-roundoff-toggle" checked>
+            <span>Round off the grand total to the nearest rupee</span>
+          </label>
+        </div>
+
+        <div class="section-title">Summary</div>
+        <div class="card" id="so-totals-card"></div>
+
+        <div style="margin-top:16px;display:flex;flex-direction:column;gap:8px;">
+          <button class="btn btn-primary" id="so-save-btn">Save &amp; Confirm</button>
+          <button class="btn btn-outline" id="so-save-draft-btn">Save as Draft</button>
+        </div>
+      </div>
+    </main>
+
+    <nav class="bottom">
+      <button class="tab active" data-tab="home"><span class="ic">&#127968;</span>Home</button>
+      <button class="tab" data-tab="billing"><span class="ic">&#128220;</span>Billing</button>
+      <button class="tab" data-tab="inventory"><span class="ic">&#128230;</span>Inventory</button>
+      <button class="tab" data-tab="customers"><span class="ic">&#128100;</span>Customers</button>
+      <button class="tab" data-tab="reports"><span class="ic">&#128202;</span>Reports</button>
+      <button class="tab" data-tab="cashbook"><span class="ic">&#128181;</span>Cash Book</button>
+      <button class="tab" data-tab="delivery"><span class="ic">&#128666;</span>Delivery</button>
+    </nav>
+
+    <div class="wa-fab-wrap"><button class="wa-fab" id="wa-fab-btn" title="Open WhatsApp">
+      <svg viewBox="0 0 32 32" width="28" height="28" fill="#fff"><path d="M16.004 3C9.03 3 3.374 8.65 3.374 15.62c0 2.44.68 4.72 1.86 6.67L3 29l6.87-2.2a12.6 12.6 0 0 0 6.13 1.57h.005c6.97 0 12.63-5.65 12.63-12.62C28.635 8.65 22.98 3 16.004 3Zm0 22.9h-.004a10.46 10.46 0 0 1-5.34-1.46l-.383-.227-3.98 1.28 1.3-3.87-.25-.4a10.44 10.44 0 0 1-1.61-5.6c0-5.79 4.72-10.5 10.53-10.5 2.81 0 5.45 1.1 7.44 3.08a10.43 10.43 0 0 1 3.08 7.43c0 5.8-4.72 10.5-10.53 10.5Zm5.77-7.87c-.316-.158-1.87-.923-2.16-1.03-.29-.106-.5-.158-.71.158-.21.316-.812 1.03-.996 1.24-.184.21-.368.237-.684.08-.316-.158-1.334-.492-2.542-1.57-.94-.838-1.574-1.874-1.758-2.19-.184-.316-.02-.487.138-.645.142-.14.316-.368.474-.552.158-.184.21-.316.316-.526.106-.21.053-.395-.026-.553-.08-.158-.71-1.71-.973-2.343-.256-.615-.517-.532-.71-.542l-.605-.01c-.21 0-.552.079-.842.395s-1.106 1.08-1.106 2.634 1.132 3.055 1.29 3.266c.158.21 2.228 3.4 5.398 4.77.754.325 1.343.52 1.802.665.757.24 1.446.207 1.99.126.607-.09 1.87-.764 2.134-1.502.264-.738.264-1.37.184-1.502-.08-.132-.29-.21-.605-.368Z"/></svg>
+    </button></div>
+  </div>
+
+  <!-- ============ SCRIM + SHEETS ============ -->
+  <div class="scrim" id="scrim"></div>
+
+  <div class="sheet" id="sheet-product-detail"></div>
+  <div class="sheet" id="sheet-customer-detail"></div>
+  <div class="sheet" id="sheet-supplier-detail"></div>
+  <div class="sheet" id="sheet-add-product"></div>
+  <div class="sheet" id="sheet-add-customer"></div>
+  <div class="sheet" id="sheet-add-supplier"></div>
+  <div class="sheet" id="sheet-settings"></div>
+  <div class="sheet" id="sheet-staff"></div>
+  <div class="sheet" id="sheet-accounting"></div>
+  <div class="sheet" id="sheet-add-staff"></div>
+  <div class="sheet" id="sheet-audit-log"></div>
+  <div class="sheet" id="sheet-record-payment"></div>
+  <div class="sheet" id="sheet-record-purchase-payment"></div>
+  <div class="sheet" id="sheet-supplier-opening-balance"></div>
+  <div class="sheet" id="sheet-customer-opening-balance"></div>
+  <div class="sheet" id="sheet-quick-payment"></div>
+  <div class="sheet" id="sheet-stock-in"></div>
+  <div class="sheet" id="sheet-opening-stock"></div>
+  <div class="sheet" id="sheet-cash-entry"></div>
+  <div class="sheet" id="sheet-bank-entry"></div>
+  <div class="sheet" id="sheet-bank-account"></div>
+  <div class="sheet" id="sheet-inquiry"></div>
+  <div class="sheet" id="sheet-pq-detail"></div>
+  <div class="sheet" id="sheet-purchase-detail"></div>
+  <div class="sheet" id="sheet-po-detail"></div>
+  <div class="sheet" id="sheet-po-brand-share"></div>
+  <div class="sheet" id="sheet-po-receive"></div>
+  <div class="sheet" id="sheet-po-trace"></div>
+  <div class="sheet" id="sheet-permissions"></div>
+  <div class="sheet" id="sheet-po-template"></div>
+  <div class="sheet" id="sheet-po-send"></div>
+  <div class="sheet" id="sheet-quotation-detail"></div>
+  <div class="sheet" id="sheet-so-detail"></div>
+  <div class="sheet" id="sheet-sales-return"></div>
+  <div class="sheet" id="sheet-sales-return-detail"></div>
+  <div class="sheet" id="sheet-purchase-return"></div>
+  <div class="sheet" id="sheet-purchase-return-detail"></div>
+  <div class="sheet" id="sheet-transfer-stock"></div>
+  <div class="sheet" id="sheet-factory-reset"></div>
+  <div class="sheet" id="sheet-outstanding-detail"></div>
+  <div class="sheet" id="sheet-ewb"></div>
+  <div class="sheet" id="sheet-return-edit"></div>
+  <div class="sheet" id="sheet-businesses"></div>
+  <!-- Signature capture and area editing. Its own sheet rather than borrowing
+       another: reusing one would overwrite whatever it was showing. -->
+  <div class="sheet" id="sheet-delivery"></div>
+  <div class="sheet" id="sheet-note"></div>
+  <div class="sheet" id="sheet-selection-detail"></div>
+  <div class="sheet" id="sheet-selection-list"></div>
+  <div class="sheet" id="sheet-doc-actions"></div>
+  <div class="sheet" id="sheet-report-drill"></div>
+  <div class="sheet" id="sheet-gst-filings"></div>
+  <div class="sheet" id="sheet-app-theme"></div>
+  <div class="sheet" id="sheet-price-list"></div>
+  <div class="sheet" id="sheet-product-search"></div>
+  <div class="sheet" id="sheet-labels"></div>
+  <div class="sheet" id="sheet-scan"></div>
+  <div class="sheet" id="sheet-set-rate"></div>
+  <div class="sheet" id="sheet-price-import"></div>
+  <div class="sheet" id="sheet-menu"></div>
+
+  <!-- ============ FULLSCREEN: STOCK REPORT PRINT ============
+       In-page print (not window.open) — a PWA installed to the home screen
+       often has nowhere for a new tab to go, so window.open("", "_blank")
+       could replace the app itself and leave the user stranded on a blank
+       page or bounced back to Home after printing. Rendering inside the
+       app's own DOM and calling window.print() directly avoids that. -->
+  <div class="fullscreen" id="fs-stock-report">
+    <div class="fs-bar">
+      <div class="fs-title">Stock Report</div>
+      <button class="fs-close" data-close-fs="fs-stock-report">&#10005;</button>
+    </div>
+    <div id="stock-report-content" style="background:#fff;color:#000;padding:16px;"></div>
+  </div>
+
+  <!-- ============ FULLSCREEN: PRINT ENGINE PREVIEW ============
+       Every report in the app previews and exports through this one screen.
+       The toolbar is inside .fs-bar, which print CSS hides, so the controls
+       can never end up on the paper. -->
+  <div class="fullscreen" id="fs-print-engine">
+    <div class="fs-bar pe-bar">
+      <div class="pe-bar-top">
+        <div class="fs-title" id="pe-doc-title">Preview</div>
+        <!-- On a phone the options are folded away by default so the sheet
+             itself gets the screen; on a wide screen they are always open and
+             this button is hidden. -->
+        <button class="btn btn-sm" id="pe-options-btn">&#9881; Options</button>
+        <button class="fs-close" data-close-fs="fs-print-engine">&#10005;</button>
+      </div>
+      <div class="pe-controls">
+        <label>Paper
+          <select id="pe-paper"><option value="A4">A4</option><option value="A5">A5</option></select>
+        </label>
+        <label>Layout
+          <select id="pe-orient">
+            <option value="portrait">Portrait</option>
+            <option value="landscape">Landscape</option>
+          </select>
+        </label>
+        <label>Margins
+          <select id="pe-margin">
+            <option value="narrow">Narrow</option>
+            <option value="normal">Normal</option>
+            <option value="wide">Wide</option>
+          </select>
+        </label>
+        <label>Pages
+          <select id="pe-fit">
+            <option value="auto">Fit one page if readable</option>
+            <option value="multi">Always multiple pages</option>
+          </select>
+        </label>
+        <label class="pe-check"><input type="checkbox" id="pe-withrate" checked> With Rate</label>
+        <label class="pe-check"><input type="checkbox" id="pe-header" checked> Header</label>
+        <label class="pe-check"><input type="checkbox" id="pe-footer" checked> Footer</label>
+        <label class="pe-check"><input type="checkbox" id="pe-logo" checked> Logo</label>
+        <button class="btn btn-sm" id="pe-columns-btn">Columns</button>
+      </div>
+      <div class="pe-actions">
+        <button class="btn btn-sm btn-gold" id="pe-print">&#128424; Print</button>
+        <button class="btn btn-sm" id="pe-pdf">PDF</button>
+        <button class="btn btn-sm" id="pe-xlsx">Excel</button>
+        <button class="btn btn-sm" id="pe-csv">CSV</button>
+      </div>
+    </div>
+    <div id="pe-colpick" class="pe-colpick" style="display:none;"></div>
+    <div id="pe-pagenote" class="pe-pagenote"></div>
+    <div id="pe-paper-wrap" class="pe-paper-wrap">
+      <div id="pe-content"></div>
+    </div>
+  </div>
+
+  <!-- ============ FULLSCREEN: PRODUCT QUERY REPORT ============ -->
+  <div class="fullscreen" id="fs-pq-report">
+    <div class="fs-bar">
+      <div class="fs-title">Product Query Report</div>
+      <!-- Lives in the bar, which print CSS hides — a warning about page count
+           has no business appearing on the paper it is warning about. -->
+      <div id="pq-page-note" style="font-size:11px;color:#b45309;font-weight:700;flex:1;text-align:right;padding-right:10px;"></div>
+      <button class="fs-close" data-close-fs="fs-pq-report">&#10005;</button>
+    </div>
+    <div id="pq-report-content" style="background:#fff;color:#000;padding:16px;"></div>
+  </div>
+
+  <!-- ============ FULLSCREEN: INVOICE PREVIEW ============ -->
+  <div class="sheet" id="sheet-pm-preview"></div>
+  <!-- Send a document on WhatsApp: individual or one of the customer's groups. -->
+  <div class="sheet" id="sheet-wa-send"></div>
+  <!-- A customer's WhatsApp groups: add, edit, switch off. -->
+  <div class="sheet" id="sheet-wa-groups"></div>
+  <div class="sheet" id="sheet-pm-templates"></div>
+  <div class="sheet" id="sheet-pm-designer"></div>
+
+  <!-- Any preview, opened big. A preview scaled to fit a phone is far too
+       small to read, so every preview is tappable and lands here at a
+       readable size, scrollable in both directions. -->
+  <div class="fullscreen" id="fs-preview-zoom">
+    <div class="fs-bar">
+      <div class="fs-title" id="fs-zoom-title">Preview</div>
+      <button class="fs-close" data-close-fs="fs-preview-zoom">&#10005;</button>
+    </div>
+    <div class="zoom-scroll" id="fs-zoom-body"></div>
+  </div>
+
+  <div class="fullscreen" id="fs-invoice">
+    <!-- Stays put while the bill scrolls. On a phone the bill is taller than
+         the screen, so a header that scrolls away takes the paper size, the
+         way out, and the With/Without Rate choice with it — leaving the one
+         control that changes what prints unreachable exactly when you are
+         looking at the print. -->
+    <div class="fs-stick">
+    <div class="fs-bar">
+      <div class="fs-title">Invoice Preview</div>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <!-- Hidden while the plain layout is the one that prints: its column
+             show/hide controls belong to the bill-book layout, and a panel
+             whose switches do nothing is worse than no panel. The A4 / A5
+             chips and the challan rate toggle beside it still work. -->
+        <button class="chip" id="bill-panel-btn" style="display:none;">&#9881; Print Settings</button>
+        <button class="chip" id="paper-a5">A5</button>
+        <button class="chip" id="paper-a4">A4</button>
+        <button class="fs-close" data-close-fs="fs-invoice">&#10005;</button>
+      </div>
+    </div>
+    <!-- Sits with the header, not above the paper: this is the control that
+         decides what the customer sees on the printed challan. -->
+    <div class="chip-row" id="challan-rate-toggle-row" style="display:none;">
+      <button class="chip selected" data-challan-rate="true">Print With Rate</button>
+      <button class="chip" data-challan-rate="false">Print Without Rate</button>
+    </div>
+    </div>
+
+    <!-- Bill Print Settings. Slides in beside the bill on a wide screen and
+         sits above it on a phone. Every change redraws the bill immediately,
+         so the panel is never describing something you cannot see. -->
+    <div class="bill-panel" id="bill-panel">
+      <div class="bp-head">Bill Print Settings</div>
+      <div class="bp-body" id="bill-panel-body"></div>
+    </div>
+    <!-- Previous / Next bill stepper. Filled by renderInvoicePageContent() only
+         when the bill was opened from a list; empty otherwise. -->
+    <div id="invoice-bill-nav" style="margin:0 16px;"></div>
+    <div class="invoice-page" id="invoice-page-content"></div>
+    <div class="print-status-row" id="print-status-row" style="display:none;"></div>
+    <div class="inv-actions">
+      <button id="inv-server-print">&#128424; Print to Shop Printer</button>
+      <button id="inv-download">&#11015; Download PDF</button>
+      <button id="inv-whatsapp-pdf">&#128172; Share PDF on WhatsApp</button>
+      <!-- Alongside the PDF share, not instead of it: the PDF is the document,
+           this is the figures as text a customer can read in the chat. -->
+      <button id="inv-whatsapp-text">&#128172; Send Details on WhatsApp</button>
+      <button id="inv-print">&#128424; Browser Print</button>
+      <button id="inv-ewb">&#128667; Generate E-Way Bill</button>
+      <!-- Screen-only. Deliberately outside .invoice-page so nothing here
+           can ever reach the printed sheet. -->
+      <div id="inv-gst-panel" style="display:none;margin-top:12px;"></div>
+    </div>
+  </div>
+
+</div>
+
+<script src="/vendor/html2canvas.min.js"></script>
+<script src="/vendor/jspdf.umd.min.js"></script>
+<!-- Shared with the server (server/routes/invoices.js requires this same file),
+     so the browser's arithmetic and the stored invoice can never disagree.
+     Must load before app.js, which uses window.Pricing at startup. -->
+<script src="/js/barcode.js"></script>
+<script src="/js/docPrint.js"></script>
+<script src="/js/pricing.js"></script>
+<script src="/js/printEngine.js"></script>
+<script src="/js/app.js"></script>
+</body>
+</html>
